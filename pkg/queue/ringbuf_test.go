@@ -1,0 +1,235 @@
+package queue
+
+import (
+	"sync"
+	"testing"
+
+	"github.com/Mustafa4ngin/ArcticMQ/pkg/message"
+)
+
+func TestRingBufferWriteRead(t *testing.T) {
+	rb := NewRingBuffer(16)
+	msg := message.New("test", []byte("hello"))
+
+	if err := rb.Write(msg); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	got, err := rb.Read()
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got.ID != msg.ID {
+		t.Fatalf("expected %s, got %s", msg.ID, got.ID)
+	}
+}
+
+func TestRingBufferFull(t *testing.T) {
+	rb := NewRingBuffer(4)
+	for i := 0; i < 4; i++ {
+		if err := rb.Write(message.New("test", []byte{byte(i)})); err != nil {
+			t.Fatalf("write failed at %d: %v", i, err)
+		}
+	}
+	if err := rb.Write(message.New("test", []byte("overflow"))); err != ErrBufferFull {
+		t.Fatalf("expected ErrBufferFull, got %v", err)
+	}
+}
+
+func TestRingBufferEmpty(t *testing.T) {
+	rb := NewRingBuffer(16)
+	_, err := rb.Read()
+	if err != ErrBufferEmpty {
+		t.Fatalf("expected ErrBufferEmpty, got %v", err)
+	}
+}
+
+func TestRingBufferWrapAround(t *testing.T) {
+	rb := NewRingBuffer(4)
+
+	for cycle := 0; cycle < 5; cycle++ {
+		for i := 0; i < 4; i++ {
+			if err := rb.Write(message.New("test", []byte{byte(cycle*4 + i)})); err != nil {
+				t.Fatalf("cycle %d write %d failed: %v", cycle, i, err)
+			}
+		}
+		for i := 0; i < 4; i++ {
+			if _, err := rb.Read(); err != nil {
+				t.Fatalf("cycle %d read %d failed: %v", cycle, i, err)
+			}
+		}
+	}
+}
+
+func TestRingBufferPeekAt(t *testing.T) {
+	rb := NewRingBuffer(16)
+	msgs := make([]*message.Message, 5)
+	for i := 0; i < 5; i++ {
+		msgs[i] = message.New("test", []byte{byte(i)})
+		rb.Write(msgs[i])
+	}
+
+	for i := uint64(0); i < 5; i++ {
+		got, err := rb.PeekAt(i)
+		if err != nil {
+			t.Fatalf("peek at %d failed: %v", i, err)
+		}
+		if got.ID != msgs[i].ID {
+			t.Fatalf("peek at %d: expected %s, got %s", i, msgs[i].ID, got.ID)
+		}
+	}
+
+	_, err := rb.PeekAt(5)
+	if err != ErrBufferEmpty {
+		t.Fatalf("expected ErrBufferEmpty for out of range peek, got %v", err)
+	}
+}
+
+func TestRingBufferBatchWrite(t *testing.T) {
+	rb := NewRingBuffer(8)
+	msgs := make([]*message.Message, 5)
+	for i := range msgs {
+		msgs[i] = message.New("test", []byte{byte(i)})
+	}
+
+	n, err := rb.WriteBatch(msgs)
+	if err != nil {
+		t.Fatalf("batch write failed: %v", err)
+	}
+	if n != 5 {
+		t.Fatalf("expected 5 written, got %d", n)
+	}
+	if rb.Len() != 5 {
+		t.Fatalf("expected len 5, got %d", rb.Len())
+	}
+}
+
+func TestRingBufferBatchWriteOverflow(t *testing.T) {
+	rb := NewRingBuffer(4)
+	msgs := make([]*message.Message, 6)
+	for i := range msgs {
+		msgs[i] = message.New("test", []byte{byte(i)})
+	}
+
+	n, err := rb.WriteBatch(msgs)
+	if err != ErrBufferFull {
+		t.Fatalf("expected ErrBufferFull, got %v", err)
+	}
+	if n != 4 {
+		t.Fatalf("expected 4 written, got %d", n)
+	}
+}
+
+func TestRingBufferBatchRead(t *testing.T) {
+	rb := NewRingBuffer(16)
+	for i := 0; i < 10; i++ {
+		rb.Write(message.New("test", []byte{byte(i)}))
+	}
+
+	batch := rb.ReadBatch(5)
+	if len(batch) != 5 {
+		t.Fatalf("expected 5, got %d", len(batch))
+	}
+	if rb.Len() != 5 {
+		t.Fatalf("expected 5 remaining, got %d", rb.Len())
+	}
+}
+
+func TestRingBufferReset(t *testing.T) {
+	rb := NewRingBuffer(16)
+	for i := 0; i < 5; i++ {
+		rb.Write(message.New("test", []byte{byte(i)}))
+	}
+	rb.Reset()
+	if rb.Len() != 0 {
+		t.Fatalf("expected 0 after reset, got %d", rb.Len())
+	}
+	if rb.WritePosition() != 0 || rb.ReadPosition() != 0 {
+		t.Fatal("positions should be 0 after reset")
+	}
+}
+
+func TestRingBufferPowerOf2(t *testing.T) {
+	tests := []struct {
+		input    int
+		expected int
+	}{
+		{0, 1},
+		{1, 1},
+		{3, 4},
+		{5, 8},
+		{7, 8},
+		{8, 8},
+		{9, 16},
+		{100, 128},
+	}
+
+	for _, tt := range tests {
+		got := nextPowerOf2(tt.input)
+		if got != tt.expected {
+			t.Errorf("nextPowerOf2(%d) = %d, want %d", tt.input, got, tt.expected)
+		}
+	}
+}
+
+func TestRingBufferConcurrent(t *testing.T) {
+	rb := NewRingBuffer(1024)
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			for rb.IsFull() {
+			}
+			rb.Write(message.New("test", []byte{byte(i)}))
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		count := 0
+		for count < 500 {
+			if rb.IsEmpty() {
+				continue
+			}
+			_, err := rb.Read()
+			if err == nil {
+				count++
+			}
+		}
+	}()
+
+	wg.Wait()
+	if rb.Len() != 0 {
+		t.Fatalf("expected 0 remaining, got %d", rb.Len())
+	}
+}
+
+func TestRingBufferCapacity(t *testing.T) {
+	rb := NewRingBuffer(7)
+	if rb.Cap() != 8 {
+		t.Fatalf("expected capacity 8 (next power of 2), got %d", rb.Cap())
+	}
+}
+
+func TestRingBufferIsEmptyIsFull(t *testing.T) {
+	rb := NewRingBuffer(4)
+	if !rb.IsEmpty() {
+		t.Fatal("new buffer should be empty")
+	}
+	if rb.IsFull() {
+		t.Fatal("new buffer should not be full")
+	}
+
+	for i := 0; i < 4; i++ {
+		rb.Write(message.New("test", []byte{byte(i)}))
+	}
+	if rb.IsEmpty() {
+		t.Fatal("full buffer should not be empty")
+	}
+	if !rb.IsFull() {
+		t.Fatal("buffer should be full")
+	}
+}
