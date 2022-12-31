@@ -3,6 +3,7 @@ package broker
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mustafa4ngin/ArcticMQ/pkg/message"
@@ -21,16 +22,19 @@ type Partition struct {
 	mu    sync.Mutex
 }
 
+const fanOutWorkers = 64
+
 type Topic struct {
-	mu          sync.RWMutex
-	Name        string
-	Partitions  []*Partition
-	CreatedAt   time.Time
-	MessageCount uint64
-	ByteCount    uint64
+	mu           sync.RWMutex
+	Name         string
+	Partitions   []*Partition
+	CreatedAt    time.Time
+	messageCount uint64
+	byteCount    uint64
 	Subscribers  map[string]*Subscriber
 	Retained     *message.Message
 	MaxQueueSize int
+	fanOutCh     chan fanOutItem
 }
 
 type Subscriber struct {
@@ -42,6 +46,11 @@ type Subscriber struct {
 	JoinedAt time.Time
 }
 
+type fanOutItem struct {
+	callback func(*message.Message)
+	msg      *message.Message
+}
+
 func NewTopic(name string, numPartitions, maxQueueSize int) *Topic {
 	partitions := make([]*Partition, numPartitions)
 	for i := 0; i < numPartitions; i++ {
@@ -51,35 +60,44 @@ func NewTopic(name string, numPartitions, maxQueueSize int) *Topic {
 		}
 	}
 
-	return &Topic{
+	t := &Topic{
 		Name:         name,
 		Partitions:   partitions,
 		CreatedAt:    time.Now(),
 		Subscribers:  make(map[string]*Subscriber),
 		MaxQueueSize: maxQueueSize,
+		fanOutCh:     make(chan fanOutItem, 4096),
 	}
+
+	for i := 0; i < fanOutWorkers; i++ {
+		go t.fanOutWorker()
+	}
+
+	return t
 }
 
 func (t *Topic) Publish(msg *message.Message) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
+	t.mu.RLock()
 	partIdx := t.selectPartition(msg)
 	p := t.Partitions[partIdx]
 
 	p.mu.Lock()
 	if p.Queue.Len() >= t.MaxQueueSize {
 		p.mu.Unlock()
+		t.mu.RUnlock()
 		return ErrTopicFull
 	}
 	msg.Partition = partIdx
 	p.Queue.Enqueue(msg)
 	p.mu.Unlock()
 
-	t.MessageCount++
-	t.ByteCount += uint64(msg.Size())
+	subs := t.collectActiveSubs()
+	t.mu.RUnlock()
 
-	t.fanOut(msg)
+	atomic.AddUint64(&t.messageCount, 1)
+	atomic.AddUint64(&t.byteCount, uint64(msg.Size()))
+
+	t.fanOut(msg, subs)
 	return nil
 }
 
@@ -134,7 +152,10 @@ func (t *Topic) PartitionCount() int {
 func (t *Topic) QueueDepth() int {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	return t.queueDepthLocked()
+}
 
+func (t *Topic) queueDepthLocked() int {
 	total := 0
 	for _, p := range t.Partitions {
 		p.mu.Lock()
@@ -166,9 +187,9 @@ func (t *Topic) Stats() TopicStats {
 		Name:         t.Name,
 		Partitions:   len(t.Partitions),
 		Subscribers:  len(t.Subscribers),
-		MessageCount: t.MessageCount,
-		ByteCount:    t.ByteCount,
-		QueueDepth:   t.QueueDepth(),
+		MessageCount: atomic.LoadUint64(&t.messageCount),
+		ByteCount:    atomic.LoadUint64(&t.byteCount),
+		QueueDepth:   t.queueDepthLocked(),
 		CreatedAt:    t.CreatedAt,
 	}
 }
@@ -191,12 +212,30 @@ func (t *Topic) selectPartition(msg *message.Message) int {
 	return int(h % uint32(len(t.Partitions)))
 }
 
-func (t *Topic) fanOut(msg *message.Message) {
+func (t *Topic) collectActiveSubs() []Subscriber {
+	subs := make([]Subscriber, 0, len(t.Subscribers))
 	for _, sub := range t.Subscribers {
 		if sub.Active && sub.Callback != nil {
-			clone := msg.Clone()
-			go sub.Callback(clone)
+			subs = append(subs, *sub)
 		}
+	}
+	return subs
+}
+
+func (t *Topic) fanOut(msg *message.Message, subs []Subscriber) {
+	for i := range subs {
+		clone := msg.Clone()
+		select {
+		case t.fanOutCh <- fanOutItem{callback: subs[i].Callback, msg: clone}:
+		default:
+			go subs[i].Callback(clone)
+		}
+	}
+}
+
+func (t *Topic) fanOutWorker() {
+	for item := range t.fanOutCh {
+		item.callback(item.msg)
 	}
 }
 

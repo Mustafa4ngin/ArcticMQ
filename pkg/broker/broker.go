@@ -3,6 +3,7 @@ package broker
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mustafa4ngin/ArcticMQ/pkg/config"
@@ -25,11 +26,11 @@ type Broker struct {
 }
 
 type BrokerStats struct {
-	TopicCount      int
-	TotalMessages   uint64
-	TotalBytes      uint64
-	TotalSubscribers int
-	StartedAt       time.Time
+	TopicCount       int
+	TotalMessages    uint64
+	TotalBytes       uint64
+	TotalSubscribers int64
+	StartedAt        time.Time
 }
 
 func New(cfg *config.BrokerConfig) *Broker {
@@ -143,10 +144,8 @@ func (b *Broker) Publish(topicName string, msg *message.Message) error {
 		}
 	}
 
-	b.mu.Lock()
-	b.stats.TotalMessages++
-	b.stats.TotalBytes += uint64(msg.Size())
-	b.mu.Unlock()
+	atomic.AddUint64(&b.stats.TotalMessages, 1)
+	atomic.AddUint64(&b.stats.TotalBytes, uint64(msg.Size()))
 
 	return nil
 }
@@ -167,9 +166,7 @@ func (b *Broker) Subscribe(topicName string, sub *Subscriber) error {
 
 	topic.Subscribe(sub)
 
-	b.mu.Lock()
-	b.stats.TotalSubscribers++
-	b.mu.Unlock()
+	atomic.AddInt64(&b.stats.TotalSubscribers, 1)
 
 	return nil
 }
@@ -189,9 +186,7 @@ func (b *Broker) Unsubscribe(topicName, subscriberID string) error {
 	}
 
 	if topic.Unsubscribe(subscriberID) {
-		b.mu.Lock()
-		b.stats.TotalSubscribers--
-		b.mu.Unlock()
+		atomic.AddInt64(&b.stats.TotalSubscribers, -1)
 	}
 
 	return nil
@@ -207,8 +202,17 @@ func (b *Broker) RemoveRoute(subscriberID, pattern string) {
 
 func (b *Broker) Stats() BrokerStats {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.stats
+	tc := b.stats.TopicCount
+	sa := b.stats.StartedAt
+	b.mu.RUnlock()
+
+	return BrokerStats{
+		TopicCount:       tc,
+		TotalMessages:    atomic.LoadUint64(&b.stats.TotalMessages),
+		TotalBytes:       atomic.LoadUint64(&b.stats.TotalBytes),
+		TotalSubscribers: atomic.LoadInt64(&b.stats.TotalSubscribers),
+		StartedAt:        sa,
+	}
 }
 
 func (b *Broker) TopicStats(name string) (TopicStats, error) {
