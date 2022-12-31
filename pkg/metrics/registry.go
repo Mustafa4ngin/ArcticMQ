@@ -1,6 +1,8 @@
 package metrics
 
 import (
+	"sort"
+	"strings"
 	"sync"
 )
 
@@ -65,6 +67,9 @@ func (r *Registry) GetCounter(name string) *Counter {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	if c, ok := r.counters[name]; ok {
+		return c
+	}
 	for _, c := range r.counters {
 		if c.Name() == name {
 			return c
@@ -77,6 +82,9 @@ func (r *Registry) GetGauge(name string) *Gauge {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	if g, ok := r.gauges[name]; ok {
+		return g
+	}
 	for _, g := range r.gauges {
 		if g.Name() == name {
 			return g
@@ -167,9 +175,20 @@ func makeKey(name string, tags map[string]string) string {
 		return name
 	}
 
-	key := name
-	for k, v := range tags {
-		key += "|" + k + "=" + v
+	keys := make([]string, 0, len(tags))
+	for k := range tags {
+		keys = append(keys, k)
 	}
-	return key
+	sort.Strings(keys)
+
+	var b strings.Builder
+	b.Grow(len(name) + len(tags)*16)
+	b.WriteString(name)
+	for _, k := range keys {
+		b.WriteByte('|')
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(tags[k])
+	}
+	return b.String()
 }

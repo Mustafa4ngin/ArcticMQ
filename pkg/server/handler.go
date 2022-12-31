@@ -1,13 +1,24 @@
 package server
 
 import (
+	"sync"
+
 	"github.com/Mustafa4ngin/ArcticMQ/pkg/broker"
 	"github.com/Mustafa4ngin/ArcticMQ/pkg/consumer"
 	"github.com/Mustafa4ngin/ArcticMQ/pkg/metrics"
 	"github.com/Mustafa4ngin/ArcticMQ/pkg/protocol"
 )
 
+var cmdTagCache [256]map[string]string
+
+func init() {
+	for i := range cmdTagCache {
+		cmdTagCache[i] = map[string]string{"cmd": protocol.CommandType(i).String()}
+	}
+}
+
 type Handler struct {
+	mu       sync.RWMutex
 	broker   *broker.Broker
 	groups   map[string]*consumer.Group
 	offsets  *consumer.OffsetStore
@@ -27,7 +38,7 @@ func (h *Handler) HandleFrame(conn *Connection, frame *protocol.Frame) *protocol
 	conn.IncrementRequests()
 	conn.Touch()
 
-	h.metrics.Counter("requests_total", map[string]string{"cmd": frame.Command.String()}).Inc()
+	h.metrics.Counter("requests_total", cmdTagCache[frame.Command]).Inc()
 
 	switch frame.Command {
 	case protocol.CmdPublish:

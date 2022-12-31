@@ -6,12 +6,17 @@ import (
 	"sync"
 )
 
+const defaultWindowSize = 8192
+
 type Histogram struct {
 	mu      sync.Mutex
 	name    string
-	values  []float64
+	window  []float64
+	winPos  int
+	winFull bool
 	count   int64
 	sum     float64
+	sumSq   float64
 	min     float64
 	max     float64
 	buckets []float64
@@ -26,7 +31,7 @@ func NewHistogram(name string, buckets []float64, tags map[string]string) *Histo
 	sort.Float64s(buckets)
 	return &Histogram{
 		name:    name,
-		values:  make([]float64, 0, 1024),
+		window:  make([]float64, defaultWindowSize),
 		min:     math.MaxFloat64,
 		max:     -math.MaxFloat64,
 		buckets: buckets,
@@ -43,9 +48,16 @@ func (h *Histogram) Observe(value float64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.values = append(h.values, value)
+	h.window[h.winPos] = value
+	h.winPos++
+	if h.winPos >= len(h.window) {
+		h.winPos = 0
+		h.winFull = true
+	}
+
 	h.count++
 	h.sum += value
+	h.sumSq += value * value
 
 	if value < h.min {
 		h.min = value
@@ -55,11 +67,14 @@ func (h *Histogram) Observe(value float64) {
 	}
 
 	idx := sort.SearchFloat64s(h.buckets, value)
-	if idx < len(h.buckets) && h.buckets[idx] == value {
-		h.counts[idx]++
-	} else {
-		h.counts[idx]++
+	h.counts[idx]++
+}
+
+func (h *Histogram) windowLen() int {
+	if h.winFull {
+		return len(h.window)
 	}
+	return h.winPos
 }
 
 func (h *Histogram) Count() int64 {
@@ -105,20 +120,21 @@ func (h *Histogram) Percentile(p float64) float64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if len(h.values) == 0 {
+	n := h.windowLen()
+	if n == 0 {
 		return 0
 	}
 
-	sorted := make([]float64, len(h.values))
-	copy(sorted, h.values)
+	sorted := make([]float64, n)
+	copy(sorted, h.window[:n])
 	sort.Float64s(sorted)
 
-	rank := p / 100.0 * float64(len(sorted)-1)
+	rank := p / 100.0 * float64(n-1)
 	lower := int(math.Floor(rank))
 	upper := int(math.Ceil(rank))
 	frac := rank - float64(lower)
 
-	if lower == upper || upper >= len(sorted) {
+	if lower == upper || upper >= n {
 		return sorted[lower]
 	}
 
@@ -134,12 +150,10 @@ func (h *Histogram) StdDev() float64 {
 	}
 
 	mean := h.sum / float64(h.count)
-	var variance float64
-	for _, v := range h.values {
-		diff := v - mean
-		variance += diff * diff
+	variance := (h.sumSq / float64(h.count)) - (mean * mean)
+	if variance < 0 {
+		variance = 0
 	}
-	variance /= float64(h.count - 1)
 
 	return math.Sqrt(variance)
 }
@@ -159,9 +173,11 @@ func (h *Histogram) Reset() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.values = h.values[:0]
+	h.winPos = 0
+	h.winFull = false
 	h.count = 0
 	h.sum = 0
+	h.sumSq = 0
 	h.min = math.MaxFloat64
 	h.max = -math.MaxFloat64
 	for i := range h.counts {
