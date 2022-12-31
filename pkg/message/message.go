@@ -1,8 +1,9 @@
 package message
 
 import (
-	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
+	"sync/atomic"
 	"time"
 )
 
@@ -126,10 +127,19 @@ func (m *Message) Clone() *Message {
 	}
 }
 
+var idCounter uint64
+
+func GenerateID() string {
+	return generateID()
+}
+
 func generateID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	ts := uint64(time.Now().UnixNano())
+	seq := atomic.AddUint64(&idCounter, 1)
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[:8], ts)
+	binary.BigEndian.PutUint64(b[8:], seq)
+	return hex.EncodeToString(b[:])
 }
 
 type Batch struct {

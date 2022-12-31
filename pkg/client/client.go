@@ -36,6 +36,7 @@ func DefaultOptions(addr string) *Options {
 
 type Client struct {
 	mu       sync.Mutex
+	writeMu  sync.Mutex
 	opts     *Options
 	conn     net.Conn
 	connected bool
@@ -157,22 +158,26 @@ func (c *Client) Fetch(topic string, maxMessages int, timeout time.Duration) err
 }
 
 func (c *Client) sendCommand(cmd protocol.CommandType, payload []byte) (*protocol.Frame, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 
+	c.mu.Lock()
 	if !c.connected {
+		c.mu.Unlock()
 		return nil, ErrNotConnected
 	}
+	conn := c.conn
+	c.mu.Unlock()
 
 	frame := protocol.NewFrame(cmd, payload)
 
-	c.conn.SetWriteDeadline(time.Now().Add(c.opts.WriteTimeout))
-	if err := protocol.WriteFrame(c.conn, frame); err != nil {
+	conn.SetWriteDeadline(time.Now().Add(c.opts.WriteTimeout))
+	if err := protocol.WriteFrame(conn, frame); err != nil {
 		return nil, err
 	}
 
-	c.conn.SetReadDeadline(time.Now().Add(c.opts.ReadTimeout))
-	resp, err := protocol.ReadFrame(c.conn)
+	conn.SetReadDeadline(time.Now().Add(c.opts.ReadTimeout))
+	resp, err := protocol.ReadFrame(conn)
 	if err != nil {
 		return nil, err
 	}

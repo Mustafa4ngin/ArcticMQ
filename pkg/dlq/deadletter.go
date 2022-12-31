@@ -16,6 +16,7 @@ var (
 type DeadLetterQueue struct {
 	mu         sync.RWMutex
 	messages   []*DeadMessage
+	index      map[string]int
 	maxSize    int
 	enabled    bool
 	stats      DLQStats
@@ -41,6 +42,7 @@ type DLQStats struct {
 func New(maxSize int, enabled bool) *DeadLetterQueue {
 	return &DeadLetterQueue{
 		messages: make([]*DeadMessage, 0, 64),
+		index:    make(map[string]int, 64),
 		maxSize:  maxSize,
 		enabled:  enabled,
 	}
@@ -68,6 +70,7 @@ func (dlq *DeadLetterQueue) Add(msg *message.Message, reason, lastError string) 
 	}
 
 	msg.Status = message.StatusDead
+	dlq.index[msg.ID] = len(dlq.messages)
 	dlq.messages = append(dlq.messages, dm)
 	dlq.stats.TotalReceived++
 	dlq.stats.CurrentSize = len(dlq.messages)
@@ -88,37 +91,49 @@ func (dlq *DeadLetterQueue) Peek(limit int) []*DeadMessage {
 	return result
 }
 
+func (dlq *DeadLetterQueue) removeAt(i int) {
+	last := len(dlq.messages) - 1
+	if i != last {
+		dlq.messages[i] = dlq.messages[last]
+		dlq.index[dlq.messages[i].Original.ID] = i
+	}
+	dlq.messages[last] = nil
+	dlq.messages = dlq.messages[:last]
+}
+
 func (dlq *DeadLetterQueue) Remove(msgID string) bool {
 	dlq.mu.Lock()
 	defer dlq.mu.Unlock()
 
-	for i, dm := range dlq.messages {
-		if dm.Original.ID == msgID {
-			dlq.messages = append(dlq.messages[:i], dlq.messages[i+1:]...)
-			dlq.stats.CurrentSize = len(dlq.messages)
-			return true
-		}
+	i, ok := dlq.index[msgID]
+	if !ok {
+		return false
 	}
-	return false
+	delete(dlq.index, msgID)
+	dlq.removeAt(i)
+	dlq.stats.CurrentSize = len(dlq.messages)
+	return true
 }
 
 func (dlq *DeadLetterQueue) RetryOne(msgID string) (*message.Message, bool) {
 	dlq.mu.Lock()
 	defer dlq.mu.Unlock()
 
-	for i, dm := range dlq.messages {
-		if dm.Original.ID == msgID {
-			msg := dm.Original.Clone()
-			msg.Status = message.StatusPending
-			msg.Attempts++
-
-			dlq.messages = append(dlq.messages[:i], dlq.messages[i+1:]...)
-			dlq.stats.TotalRetried++
-			dlq.stats.CurrentSize = len(dlq.messages)
-			return msg, true
-		}
+	i, ok := dlq.index[msgID]
+	if !ok {
+		return nil, false
 	}
-	return nil, false
+
+	dm := dlq.messages[i]
+	msg := dm.Original.Clone()
+	msg.Status = message.StatusPending
+	msg.Attempts++
+
+	delete(dlq.index, msgID)
+	dlq.removeAt(i)
+	dlq.stats.TotalRetried++
+	dlq.stats.CurrentSize = len(dlq.messages)
+	return msg, true
 }
 
 func (dlq *DeadLetterQueue) RetryAll() []*message.Message {
@@ -135,6 +150,7 @@ func (dlq *DeadLetterQueue) RetryAll() []*message.Message {
 	}
 
 	dlq.messages = dlq.messages[:0]
+	dlq.index = make(map[string]int, 64)
 	dlq.stats.CurrentSize = 0
 	return retried
 }
@@ -146,6 +162,7 @@ func (dlq *DeadLetterQueue) Purge() int {
 	count := len(dlq.messages)
 	dlq.stats.TotalDiscarded += uint64(count)
 	dlq.messages = dlq.messages[:0]
+	dlq.index = make(map[string]int, 64)
 	dlq.stats.CurrentSize = 0
 	return count
 }
@@ -168,8 +185,16 @@ func (dlq *DeadLetterQueue) PurgeOlderThan(age time.Duration) int {
 	}
 
 	dlq.messages = kept
+	dlq.rebuildIndex()
 	dlq.stats.CurrentSize = len(dlq.messages)
 	return purged
+}
+
+func (dlq *DeadLetterQueue) rebuildIndex() {
+	dlq.index = make(map[string]int, len(dlq.messages))
+	for i, dm := range dlq.messages {
+		dlq.index[dm.Original.ID] = i
+	}
 }
 
 func (dlq *DeadLetterQueue) Len() int {

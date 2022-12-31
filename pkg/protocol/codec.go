@@ -132,11 +132,18 @@ func DecodePublish(data []byte) (*message.Message, error) {
 		headers[key] = val
 	}
 
-	msg := message.New(topic, payload)
-	msg.Priority = priority
-	msg.DeliverAt = deliverAt
-	msg.ExpiresAt = expiresAt
-	msg.Headers = headers
+	msg := &message.Message{
+		ID:          message.GenerateID(),
+		Topic:       topic,
+		Payload:     payload,
+		Headers:     headers,
+		Priority:    priority,
+		CreatedAt:   time.Now(),
+		DeliverAt:   deliverAt,
+		ExpiresAt:   expiresAt,
+		MaxAttempts: 3,
+		Status:      message.StatusPending,
+	}
 	return msg, nil
 }
 
