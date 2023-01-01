@@ -2,6 +2,7 @@ package dlq
 
 import (
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -135,19 +136,25 @@ func (rm *RetryManager) PollReady() []*message.Message {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 
-	now := time.Now()
-	var ready []*message.Message
-	var remaining []*RetryEntry
-
-	for _, entry := range rm.pending {
-		if !entry.NextTry.After(now) {
-			ready = append(ready, entry.Message)
-		} else {
-			remaining = append(remaining, entry)
-		}
+	if len(rm.pending) == 0 {
+		return nil
 	}
 
-	rm.pending = remaining
+	now := time.Now()
+
+	cutoff := sort.Search(len(rm.pending), func(i int) bool {
+		return rm.pending[i].NextTry.After(now)
+	})
+
+	if cutoff == 0 {
+		return nil
+	}
+
+	ready := make([]*message.Message, cutoff)
+	for i := 0; i < cutoff; i++ {
+		ready[i] = rm.pending[i].Message
+	}
+	rm.pending = rm.pending[cutoff:]
 	return ready
 }
 

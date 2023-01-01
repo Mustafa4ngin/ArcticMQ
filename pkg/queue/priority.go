@@ -7,9 +7,10 @@ import (
 )
 
 type PriorityQueue struct {
-	mu    sync.RWMutex
-	heap  []*message.Message
-	maxSz int
+	mu      sync.RWMutex
+	heap    []*message.Message
+	idxMap  map[string]int
+	maxSz   int
 }
 
 func NewPriority(maxSize int) *PriorityQueue {
@@ -17,8 +18,9 @@ func NewPriority(maxSize int) *PriorityQueue {
 		maxSize = 16
 	}
 	return &PriorityQueue{
-		heap:  make([]*message.Message, 0, 16),
-		maxSz: maxSize,
+		heap:   make([]*message.Message, 0, 16),
+		idxMap: make(map[string]int, 16),
+		maxSz:  maxSize,
 	}
 }
 
@@ -31,7 +33,9 @@ func (pq *PriorityQueue) Enqueue(msg *message.Message) bool {
 	}
 
 	pq.heap = append(pq.heap, msg)
-	pq.siftUp(len(pq.heap) - 1)
+	idx := len(pq.heap) - 1
+	pq.idxMap[msg.ID] = idx
+	pq.siftUp(idx)
 	return true
 }
 
@@ -44,8 +48,12 @@ func (pq *PriorityQueue) Dequeue() *message.Message {
 	}
 
 	msg := pq.heap[0]
+	delete(pq.idxMap, msg.ID)
 	last := len(pq.heap) - 1
-	pq.heap[0] = pq.heap[last]
+	if last > 0 {
+		pq.heap[0] = pq.heap[last]
+		pq.idxMap[pq.heap[0].ID] = 0
+	}
 	pq.heap[last] = nil
 	pq.heap = pq.heap[:last]
 
@@ -81,20 +89,16 @@ func (pq *PriorityQueue) Remove(id string) bool {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
 
-	idx := -1
-	for i, m := range pq.heap {
-		if m.ID == id {
-			idx = i
-			break
-		}
-	}
-	if idx == -1 {
+	idx, ok := pq.idxMap[id]
+	if !ok {
 		return false
 	}
+	delete(pq.idxMap, id)
 
 	last := len(pq.heap) - 1
 	if idx != last {
 		pq.heap[idx] = pq.heap[last]
+		pq.idxMap[pq.heap[idx].ID] = idx
 		pq.heap[last] = nil
 		pq.heap = pq.heap[:last]
 		pq.siftDown(idx)
@@ -110,6 +114,7 @@ func (pq *PriorityQueue) Clear() {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
 	pq.heap = pq.heap[:0]
+	pq.idxMap = make(map[string]int, 16)
 }
 
 func (pq *PriorityQueue) DrainByPriority(minPrio message.Priority, limit int) []*message.Message {
@@ -121,6 +126,7 @@ func (pq *PriorityQueue) DrainByPriority(minPrio message.Priority, limit int) []
 
 	for _, m := range pq.heap {
 		if m.Priority >= minPrio && len(result) < limit {
+			delete(pq.idxMap, m.ID)
 			result = append(result, m)
 		} else {
 			remaining = append(remaining, m)
@@ -128,6 +134,9 @@ func (pq *PriorityQueue) DrainByPriority(minPrio message.Priority, limit int) []
 	}
 
 	pq.heap = remaining
+	for i, m := range pq.heap {
+		pq.idxMap[m.ID] = i
+	}
 	for i := len(pq.heap)/2 - 1; i >= 0; i-- {
 		pq.siftDown(i)
 	}
@@ -142,11 +151,17 @@ func (pq *PriorityQueue) less(i, j int) bool {
 	return pq.heap[i].CreatedAt.Before(pq.heap[j].CreatedAt)
 }
 
+func (pq *PriorityQueue) swap(i, j int) {
+	pq.heap[i], pq.heap[j] = pq.heap[j], pq.heap[i]
+	pq.idxMap[pq.heap[i].ID] = i
+	pq.idxMap[pq.heap[j].ID] = j
+}
+
 func (pq *PriorityQueue) siftUp(i int) {
 	for i > 0 {
 		parent := (i - 1) / 2
 		if pq.less(i, parent) {
-			pq.heap[i], pq.heap[parent] = pq.heap[parent], pq.heap[i]
+			pq.swap(i, parent)
 			i = parent
 		} else {
 			break
@@ -170,7 +185,7 @@ func (pq *PriorityQueue) siftDown(i int) {
 		if smallest == i {
 			break
 		}
-		pq.heap[i], pq.heap[smallest] = pq.heap[smallest], pq.heap[i]
+		pq.swap(i, smallest)
 		i = smallest
 	}
 }

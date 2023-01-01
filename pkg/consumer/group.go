@@ -2,6 +2,7 @@ package consumer
 
 import (
 	"errors"
+	"sort"
 	"sync"
 	"time"
 )
@@ -181,24 +182,14 @@ func (g *Group) rebalance() {
 		memberList = append(memberList, m)
 	}
 
-	sortMembers(memberList)
+	sort.Slice(memberList, func(i, j int) bool {
+		return memberList[i].ID < memberList[j].ID
+	})
 
 	for p := 0; p < g.TotalParts; p++ {
 		idx := p % len(memberList)
 		m := memberList[idx]
 		m.Partitions = append(m.Partitions, p)
 		g.Assignments[p] = m.ID
-	}
-}
-
-func sortMembers(members []*Member) {
-	for i := 1; i < len(members); i++ {
-		key := members[i]
-		j := i - 1
-		for j >= 0 && members[j].ID > key.ID {
-			members[j+1] = members[j]
-			j--
-		}
-		members[j+1] = key
 	}
 }

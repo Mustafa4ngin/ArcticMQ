@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"sort"
 	"sync"
 	"time"
 
@@ -17,15 +18,16 @@ type wheelSlot struct {
 }
 
 type DelayQueue struct {
-	mu        sync.Mutex
-	wheel     [wheelSize]wheelSlot
-	overflow  []*message.Message
-	cursor    int
-	epoch     time.Time
-	ticks     uint64
-	readyCh   chan struct{}
-	stopCh    chan struct{}
-	stopped   bool
+	mu         sync.Mutex
+	wheel      [wheelSize]wheelSlot
+	overflow   []*message.Message
+	cursor     int
+	epoch      time.Time
+	ticks      uint64
+	totalCount int
+	readyCh    chan struct{}
+	stopCh     chan struct{}
+	stopped    bool
 }
 
 func NewDelay() *DelayQueue {
@@ -40,6 +42,8 @@ func NewDelay() *DelayQueue {
 func (dq *DelayQueue) Schedule(msg *message.Message) {
 	dq.mu.Lock()
 	defer dq.mu.Unlock()
+
+	dq.totalCount++
 
 	delay := time.Until(msg.DeliverAt)
 	if delay <= 0 {
@@ -57,8 +61,17 @@ func (dq *DelayQueue) Schedule(msg *message.Message) {
 		slot := (dq.cursor + int(ticksFromNow)) % wheelSize
 		dq.wheel[slot].msgs = append(dq.wheel[slot].msgs, msg)
 	} else {
-		dq.overflow = append(dq.overflow, msg)
+		dq.insertOverflowSorted(msg)
 	}
+}
+
+func (dq *DelayQueue) insertOverflowSorted(msg *message.Message) {
+	pos := sort.Search(len(dq.overflow), func(i int) bool {
+		return dq.overflow[i].DeliverAt.After(msg.DeliverAt)
+	})
+	dq.overflow = append(dq.overflow, nil)
+	copy(dq.overflow[pos+1:], dq.overflow[pos:])
+	dq.overflow[pos] = msg
 }
 
 func (dq *DelayQueue) Advance() []*message.Message {
@@ -69,52 +82,47 @@ func (dq *DelayQueue) Advance() []*message.Message {
 	dq.ticks++
 
 	slot := &dq.wheel[dq.cursor]
-	ready := slot.msgs
+	msgs := slot.msgs
 	slot.msgs = nil
 
 	now := time.Now()
-	var stillPending []*message.Message
-	for _, m := range ready {
-		if m.DeliverAt.After(now) {
-			stillPending = append(stillPending, m)
-		}
-	}
-
 	var actuallyReady []*message.Message
-	for _, m := range ready {
+
+	for _, m := range msgs {
 		if !m.DeliverAt.After(now) {
 			actuallyReady = append(actuallyReady, m)
+		} else {
+			slot.msgs = append(slot.msgs, m)
 		}
 	}
 
-	if len(stillPending) > 0 {
-		slot.msgs = append(slot.msgs, stillPending...)
-	}
-
-	dq.promoteOverflow()
+	dq.totalCount -= len(actuallyReady)
+	dq.promoteOverflow(now)
 
 	return actuallyReady
 }
 
-func (dq *DelayQueue) promoteOverflow() {
-	now := time.Now()
-	var remaining []*message.Message
-
-	for _, m := range dq.overflow {
+func (dq *DelayQueue) promoteOverflow(now time.Time) {
+	cutoff := 0
+	for i, m := range dq.overflow {
 		delay := m.DeliverAt.Sub(now)
-		ticksFromNow := uint64(delay / tickDuration)
+		if delay > time.Duration(wheelSize)*tickDuration {
+			cutoff = i
+			break
+		}
 
+		ticksFromNow := uint64(delay / tickDuration)
 		if delay <= 0 {
-			slot := &dq.wheel[dq.cursor]
-			slot.msgs = append(slot.msgs, m)
-		} else if ticksFromNow < wheelSize {
+			dq.wheel[dq.cursor].msgs = append(dq.wheel[dq.cursor].msgs, m)
+		} else {
 			slotIdx := (dq.cursor + int(ticksFromNow)) % wheelSize
 			dq.wheel[slotIdx].msgs = append(dq.wheel[slotIdx].msgs, m)
-		} else {
-			remaining = append(remaining, m)
 		}
+		cutoff = i + 1
 	}
-	dq.overflow = remaining
+	if cutoff > 0 {
+		dq.overflow = dq.overflow[cutoff:]
+	}
 }
 
 func (dq *DelayQueue) PollReady() []*message.Message {
@@ -141,12 +149,7 @@ func (dq *DelayQueue) PollReady() []*message.Message {
 func (dq *DelayQueue) Len() int {
 	dq.mu.Lock()
 	defer dq.mu.Unlock()
-
-	total := len(dq.overflow)
-	for i := 0; i < wheelSize; i++ {
-		total += len(dq.wheel[i].msgs)
-	}
-	return total
+	return dq.totalCount
 }
 
 func (dq *DelayQueue) Cancel(id string) bool {
@@ -157,6 +160,7 @@ func (dq *DelayQueue) Cancel(id string) bool {
 		for j, m := range dq.wheel[i].msgs {
 			if m.ID == id {
 				dq.wheel[i].msgs = append(dq.wheel[i].msgs[:j], dq.wheel[i].msgs[j+1:]...)
+				dq.totalCount--
 				return true
 			}
 		}
@@ -165,6 +169,7 @@ func (dq *DelayQueue) Cancel(id string) bool {
 	for j, m := range dq.overflow {
 		if m.ID == id {
 			dq.overflow = append(dq.overflow[:j], dq.overflow[j+1:]...)
+			dq.totalCount--
 			return true
 		}
 	}
@@ -179,6 +184,7 @@ func (dq *DelayQueue) Clear() {
 		dq.wheel[i].msgs = nil
 	}
 	dq.overflow = nil
+	dq.totalCount = 0
 }
 
 func (dq *DelayQueue) Stop() {

@@ -13,7 +13,7 @@ var (
 type Pool struct {
 	mu      sync.Mutex
 	opts    *Options
-	clients []*Client
+	clients map[*Client]struct{}
 	idle    []*Client
 	maxSize int
 	created int
@@ -23,7 +23,7 @@ type Pool struct {
 func NewPool(opts *Options, maxSize int) *Pool {
 	return &Pool{
 		opts:    opts,
-		clients: make([]*Client, 0, maxSize),
+		clients: make(map[*Client]struct{}, maxSize),
 		idle:    make([]*Client, 0, maxSize),
 		maxSize: maxSize,
 	}
@@ -52,7 +52,7 @@ func (p *Pool) Get() (*Client, error) {
 		return nil, err
 	}
 
-	p.clients = append(p.clients, c)
+	p.clients[c] = struct{}{}
 	p.created++
 	return c, nil
 }
@@ -80,7 +80,7 @@ func (p *Pool) Close() {
 
 	p.closed = true
 
-	for _, c := range p.clients {
+	for c := range p.clients {
 		c.Close()
 	}
 
@@ -101,11 +101,8 @@ func (p *Pool) IdleCount() int {
 }
 
 func (p *Pool) removeClient(c *Client) {
-	for i, cl := range p.clients {
-		if cl == c {
-			p.clients = append(p.clients[:i], p.clients[i+1:]...)
-			p.created--
-			break
-		}
+	if _, ok := p.clients[c]; ok {
+		delete(p.clients, c)
+		p.created--
 	}
 }
