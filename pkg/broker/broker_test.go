@@ -522,3 +522,164 @@ func TestUnsubscribeNonexistent(t *testing.T) {
 		t.Fatalf("unsubscribe non-existent should not error: %v", err)
 	}
 }
+
+// --- Commit 32: router trie matching edge case tests ---
+
+func TestTrieWildcardMultiSubscriber(t *testing.T) {
+	r := NewRouter()
+	r.AddRoute("s1", "logs.*", nil)
+	r.AddRoute("s2", "logs.*", nil)
+	r.AddRoute("s3", "logs.error", nil)
+
+	matches := r.Match("logs.error")
+	if len(matches) != 3 {
+		t.Fatalf("expected 3 matches (2 wildcard + 1 exact), got %d", len(matches))
+	}
+
+	matches = r.Match("logs.info")
+	if len(matches) != 2 {
+		t.Fatalf("expected 2 wildcard matches, got %d", len(matches))
+	}
+}
+
+func TestTrieGreaterThanDeepMatch(t *testing.T) {
+	r := NewRouter()
+	r.AddRoute("s1", "app.>", nil)
+
+	cases := []struct {
+		topic string
+		want  int
+	}{
+		{"app.web", 1},
+		{"app.web.errors", 1},
+		{"app.web.errors.critical", 1},
+		{"other.thing", 0},
+		{"app", 0},
+	}
+
+	for _, tc := range cases {
+		got := len(r.Match(tc.topic))
+		if got != tc.want {
+			t.Errorf("Match(%q) = %d, want %d", tc.topic, got, tc.want)
+		}
+	}
+}
+
+func TestTrieExactAndWildcardCombined(t *testing.T) {
+	r := NewRouter()
+	r.AddRoute("exact", "orders.created", nil)
+	r.AddRoute("wild", "orders.*", nil)
+	r.AddRoute("deep", "orders.>", nil)
+
+	matches := r.Match("orders.created")
+	if len(matches) != 3 {
+		t.Fatalf("expected 3 matches (exact+wild+deep), got %d", len(matches))
+	}
+
+	matches = r.Match("orders.deleted")
+	if len(matches) != 2 {
+		t.Fatalf("expected 2 matches (wild+deep), got %d", len(matches))
+	}
+
+	matches = r.Match("orders.created.subtype")
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match (deep only), got %d", len(matches))
+	}
+}
+
+func TestTrieRemoveAndRebuild(t *testing.T) {
+	r := NewRouter()
+	r.AddRoute("s1", "a.*", nil)
+	r.AddRoute("s2", "a.*", nil)
+	r.AddRoute("s3", "b.>", nil)
+
+	if r.RouteCount() != 3 {
+		t.Fatalf("expected 3 routes, got %d", r.RouteCount())
+	}
+
+	r.RemoveRoute("s1", "a.*")
+	if r.RouteCount() != 2 {
+		t.Fatalf("expected 2 routes after remove, got %d", r.RouteCount())
+	}
+
+	// Trie should still work for s2
+	matches := r.Match("a.x")
+	if len(matches) != 1 || matches[0].SubscriberID != "s2" {
+		t.Fatal("trie should still match s2 after removing s1")
+	}
+}
+
+func TestRouteCountAfterBulkRemoval(t *testing.T) {
+	r := NewRouter()
+	for i := 0; i < 10; i++ {
+		r.AddRoute(fmt.Sprintf("s%d", i), fmt.Sprintf("topic%d.event", i), nil)
+	}
+	if r.RouteCount() != 10 {
+		t.Fatalf("expected 10 routes, got %d", r.RouteCount())
+	}
+
+	for i := 0; i < 10; i++ {
+		r.RemoveRoute(fmt.Sprintf("s%d", i), fmt.Sprintf("topic%d.event", i))
+	}
+	if r.RouteCount() != 0 {
+		t.Fatalf("expected 0 routes after removing all, got %d", r.RouteCount())
+	}
+}
+
+func TestMatchNoRoutes(t *testing.T) {
+	r := NewRouter()
+	matches := r.Match("anything.at.all")
+	if len(matches) != 0 {
+		t.Fatalf("expected 0 matches on empty router, got %d", len(matches))
+	}
+}
+
+func TestParsePatternExact(t *testing.T) {
+	rp := ParsePattern("orders.created")
+	if rp.HasWild {
+		t.Fatal("exact pattern should not have HasWild=true")
+	}
+	if len(rp.Parts) != 2 {
+		t.Fatalf("expected 2 parts, got %d", len(rp.Parts))
+	}
+}
+
+func TestParsePatternWild(t *testing.T) {
+	rp := ParsePattern("orders.*")
+	if !rp.HasWild {
+		t.Fatal("wildcard pattern should have HasWild=true")
+	}
+}
+
+func TestParsePatternGreater(t *testing.T) {
+	rp := ParsePattern("events.>")
+	if !rp.HasWild {
+		t.Fatal("> pattern should have HasWild=true")
+	}
+}
+
+func TestMatchPatternFunction(t *testing.T) {
+	cases := []struct {
+		pattern string
+		topic   string
+		want    bool
+	}{
+		{"a.b", "a.b", true},
+		{"a.b", "a.c", false},
+		{"a.*", "a.b", true},
+		{"a.*", "a.b.c", false},
+		{"a.>", "a.b.c", true},
+		{"a.>", "a.b", true},
+		{"a.>", "b.c", false},
+		{"*.*", "a.b", true},
+	}
+
+	for _, tc := range cases {
+		pp := ParsePattern(tc.pattern)
+		tp := ParsePattern(tc.topic)
+		got := matchPattern(pp.Parts, tp.Parts)
+		if got != tc.want {
+			t.Errorf("matchPattern(%q, %q) = %v, want %v", tc.pattern, tc.topic, got, tc.want)
+		}
+	}
+}
