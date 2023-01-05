@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -323,5 +324,201 @@ func TestFNV1a(t *testing.T) {
 	}
 	if fnv1a("hello") != fnv1a("hello") {
 		t.Fatal("same string should produce same hash")
+	}
+}
+
+// --- Commit 31: comprehensive broker concurrent tests ---
+
+func TestConcurrentSubscribeUnsubscribe(t *testing.T) {
+	b := New(defaultBrokerConfig())
+	defer b.Close()
+
+	b.CreateTopic("conc-sub", 4)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			subID := fmt.Sprintf("csub-%04d", n)
+			sub := &Subscriber{ID: subID, Callback: func(m *message.Message) {}}
+			b.Subscribe("conc-sub", sub)
+			time.Sleep(time.Millisecond)
+			b.Unsubscribe("conc-sub", subID)
+		}(i)
+	}
+	wg.Wait()
+
+	stats := b.Stats()
+	if stats.TotalSubscribers != 0 {
+		t.Fatalf("expected 0 remaining subscribers, got %d", stats.TotalSubscribers)
+	}
+}
+
+func TestBrokerCloseBlocksAll(t *testing.T) {
+	b := New(defaultBrokerConfig())
+	b.CreateTopic("close-test", 2)
+	b.Close()
+
+	if err := b.Publish("close-test", message.New("close-test", []byte("x"))); err != ErrBrokerClosed {
+		t.Fatalf("expected ErrBrokerClosed on Publish, got %v", err)
+	}
+	if err := b.Subscribe("close-test", &Subscriber{ID: "s1"}); err != ErrBrokerClosed {
+		t.Fatalf("expected ErrBrokerClosed on Subscribe, got %v", err)
+	}
+	if err := b.Unsubscribe("close-test", "s1"); err != ErrBrokerClosed {
+		t.Fatalf("expected ErrBrokerClosed on Unsubscribe, got %v", err)
+	}
+	if err := b.DeleteTopic("close-test"); err != ErrBrokerClosed {
+		t.Fatalf("expected ErrBrokerClosed on DeleteTopic, got %v", err)
+	}
+	if _, err := b.GetTopic("close-test"); err != ErrBrokerClosed {
+		t.Fatalf("expected ErrBrokerClosed on GetTopic, got %v", err)
+	}
+}
+
+func TestPublishToNonexistentTopic(t *testing.T) {
+	b := New(defaultBrokerConfig())
+	defer b.Close()
+
+	err := b.Publish("ghost-topic", message.New("ghost", []byte("data")))
+	if err != ErrTopicNotFound {
+		t.Fatalf("expected ErrTopicNotFound, got %v", err)
+	}
+}
+
+func TestMaxTopicsEnforcement(t *testing.T) {
+	cfg := defaultBrokerConfig()
+	cfg.MaxTopics = 5
+	b := New(cfg)
+	defer b.Close()
+
+	for i := 0; i < 5; i++ {
+		if _, err := b.CreateTopic("topic-"+string(rune('a'+i)), 1); err != nil {
+			t.Fatalf("failed to create topic %d: %v", i, err)
+		}
+	}
+
+	_, err := b.CreateTopic("topic-overflow", 1)
+	if err != ErrMaxTopics {
+		t.Fatalf("expected ErrMaxTopics, got %v", err)
+	}
+
+	// Delete one, should allow creation again
+	b.DeleteTopic("topic-a")
+	if _, err := b.CreateTopic("topic-new", 1); err != nil {
+		t.Fatalf("expected success after delete, got %v", err)
+	}
+}
+
+func TestBrokerStatsAccuracy(t *testing.T) {
+	b := New(defaultBrokerConfig())
+	defer b.Close()
+
+	b.CreateTopic("stats-t1", 2)
+	b.CreateTopic("stats-t2", 3)
+
+	sub1 := &Subscriber{ID: "s1", Callback: func(m *message.Message) {}}
+	sub2 := &Subscriber{ID: "s2", Callback: func(m *message.Message) {}}
+	b.Subscribe("stats-t1", sub1)
+	b.Subscribe("stats-t2", sub2)
+
+	for i := 0; i < 10; i++ {
+		b.Publish("stats-t1", message.New("stats-t1", []byte("payload")))
+	}
+	for i := 0; i < 5; i++ {
+		b.Publish("stats-t2", message.New("stats-t2", []byte("data")))
+	}
+
+	time.Sleep(50 * time.Millisecond) // let fanOut finish
+
+	stats := b.Stats()
+	if stats.TopicCount != 2 {
+		t.Fatalf("expected 2 topics, got %d", stats.TopicCount)
+	}
+	if stats.TotalMessages != 15 {
+		t.Fatalf("expected 15 messages, got %d", stats.TotalMessages)
+	}
+	if stats.TotalSubscribers != 2 {
+		t.Fatalf("expected 2 subscribers, got %d", stats.TotalSubscribers)
+	}
+	if stats.TotalBytes == 0 {
+		t.Fatal("expected non-zero bytes")
+	}
+}
+
+func TestConcurrentPublishMultiTopic(t *testing.T) {
+	b := New(defaultBrokerConfig())
+	defer b.Close()
+
+	topics := []string{"ct-alpha", "ct-beta", "ct-gamma"}
+	for _, tn := range topics {
+		b.CreateTopic(tn, 4)
+	}
+
+	var wg sync.WaitGroup
+	for _, tn := range topics {
+		for i := 0; i < 5; i++ {
+			wg.Add(1)
+			go func(topic string) {
+				defer wg.Done()
+				for j := 0; j < 50; j++ {
+					b.Publish(topic, message.New(topic, []byte("msg")))
+				}
+			}(tn)
+		}
+	}
+	wg.Wait()
+
+	stats := b.Stats()
+	expected := uint64(3 * 5 * 50)
+	if stats.TotalMessages != expected {
+		t.Fatalf("expected %d messages, got %d", expected, stats.TotalMessages)
+	}
+}
+
+func TestBrokerGetTopicNotFound(t *testing.T) {
+	b := New(defaultBrokerConfig())
+	defer b.Close()
+
+	_, err := b.GetTopic("nonexistent")
+	if err != ErrTopicNotFound {
+		t.Fatalf("expected ErrTopicNotFound, got %v", err)
+	}
+}
+
+func TestBrokerTopicStatsNotFound(t *testing.T) {
+	b := New(defaultBrokerConfig())
+	defer b.Close()
+
+	_, err := b.TopicStats("nonexistent")
+	if err != ErrTopicNotFound {
+		t.Fatalf("expected ErrTopicNotFound, got %v", err)
+	}
+}
+
+func TestBrokerListTopicsAfterDelete(t *testing.T) {
+	b := New(defaultBrokerConfig())
+	defer b.Close()
+
+	b.CreateTopic("lt-1", 1)
+	b.CreateTopic("lt-2", 1)
+	b.CreateTopic("lt-3", 1)
+	b.DeleteTopic("lt-2")
+
+	topics := b.ListTopics()
+	if len(topics) != 2 {
+		t.Fatalf("expected 2 topics after delete, got %d", len(topics))
+	}
+}
+
+func TestUnsubscribeNonexistent(t *testing.T) {
+	b := New(defaultBrokerConfig())
+	defer b.Close()
+
+	b.CreateTopic("unsub-test", 1)
+	err := b.Unsubscribe("unsub-test", "ghost-sub")
+	if err != nil {
+		t.Fatalf("unsubscribe non-existent should not error: %v", err)
 	}
 }
