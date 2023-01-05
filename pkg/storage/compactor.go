@@ -81,44 +81,41 @@ func (c *Compactor) Compact() (*CompactStats, error) {
 		return stats, nil
 	}
 
-	merged := make(map[string][]byte)
-	for _, sf := range toCompact {
-		seg, err := NewSegment(sf, c.maxSegSz)
-		if err != nil {
-			continue
-		}
-
-		for _, key := range seg.Keys() {
-			val, err := seg.Get([]byte(key))
-			if err == nil {
-				stats.KeysBefore++
-				merged[key] = val
-			}
-		}
-		stats.BytesBefore += seg.Size()
-		seg.Close()
-	}
-
-	stats.KeysAfter = len(merged)
-
+	mergedKeys := make(map[string]struct{})
 	outPath := filepath.Join(c.dir, "compact-tmp.dat")
 	outSeg, err := NewSegment(outPath, c.maxSegSz*int64(len(toCompact)))
 	if err != nil {
 		return nil, err
 	}
 
-	keys := make([]string, 0, len(merged))
-	for k := range merged {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	for _, k := range keys {
-		if err := outSeg.Put([]byte(k), merged[k]); err != nil {
-			outSeg.Close()
-			os.Remove(outPath)
-			return nil, err
+	for i := len(toCompact) - 1; i >= 0; i-- {
+		sf := toCompact[i]
+		seg, err := NewSegment(sf, c.maxSegSz)
+		if err != nil {
+			continue
 		}
+		stats.BytesBefore += seg.Size()
+
+		for _, key := range seg.Keys() {
+			stats.KeysBefore++
+			if _, seen := mergedKeys[key]; seen {
+				continue
+			}
+			mergedKeys[key] = struct{}{}
+			stats.KeysAfter++
+
+			val, err := seg.Get([]byte(key))
+			if err != nil {
+				continue
+			}
+			if putErr := outSeg.Put([]byte(key), val); putErr != nil {
+				seg.Close()
+				outSeg.Close()
+				os.Remove(outPath)
+				return nil, putErr
+			}
+		}
+		seg.Close()
 	}
 
 	stats.BytesAfter = outSeg.Size()

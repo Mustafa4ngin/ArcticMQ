@@ -1,8 +1,10 @@
 package storage
 
 import (
+	"bufio"
 	"encoding/binary"
 	"os"
+	"sort"
 	"sync"
 )
 
@@ -94,12 +96,19 @@ func (idx *Index) Range(startOffset, endOffset int64) []IndexEntry {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	var result []IndexEntry
-	for _, e := range idx.entries {
-		if e.Offset >= startOffset && e.Offset <= endOffset {
-			result = append(result, e)
-		}
+	lo := sort.Search(len(idx.entries), func(i int) bool {
+		return idx.entries[i].Offset >= startOffset
+	})
+	hi := sort.Search(len(idx.entries), func(i int) bool {
+		return idx.entries[i].Offset > endOffset
+	})
+
+	if lo >= hi {
+		return nil
 	}
+
+	result := make([]IndexEntry, hi-lo)
+	copy(result, idx.entries[lo:hi])
 	return result
 }
 
@@ -123,15 +132,11 @@ func (idx *Index) TruncateAfter(offset int64) int {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	cutIdx := -1
-	for i, e := range idx.entries {
-		if e.Offset > offset {
-			cutIdx = i
-			break
-		}
-	}
+	cutIdx := sort.Search(len(idx.entries), func(i int) bool {
+		return idx.entries[i].Offset > offset
+	})
 
-	if cutIdx == -1 {
+	if cutIdx >= len(idx.entries) {
 		return 0
 	}
 
@@ -153,10 +158,12 @@ func (idx *Index) Save() error {
 	}
 	defer f.Close()
 
+	w := bufio.NewWriterSize(f, 64*1024)
+
 	header := make([]byte, 8)
 	binary.BigEndian.PutUint32(header[0:4], indexMagic)
 	binary.BigEndian.PutUint32(header[4:8], uint32(len(idx.entries)))
-	if _, err := f.Write(header); err != nil {
+	if _, err := w.Write(header); err != nil {
 		return err
 	}
 
@@ -165,11 +172,14 @@ func (idx *Index) Save() error {
 		binary.BigEndian.PutUint64(buf[0:8], uint64(e.Offset))
 		binary.BigEndian.PutUint64(buf[8:16], uint64(e.Timestamp))
 		binary.BigEndian.PutUint32(buf[16:20], e.Size)
-		if _, err := f.Write(buf); err != nil {
+		if _, err := w.Write(buf); err != nil {
 			return err
 		}
 	}
 
+	if err := w.Flush(); err != nil {
+		return err
+	}
 	return f.Sync()
 }
 

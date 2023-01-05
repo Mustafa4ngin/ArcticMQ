@@ -72,25 +72,20 @@ func WriteFrame(w io.Writer, f *Frame) error {
 		return ErrFrameTooLarge
 	}
 
-	header := make([]byte, frameHeaderLen)
-	header[0] = frameMagic
-	header[1] = f.Version
-	header[2] = byte(f.Flags)
-	header[3] = byte(f.Command)
-	binary.BigEndian.PutUint32(header[4:8], uint32(len(f.Payload)))
+	buf := make([]byte, frameHeaderLen+len(f.Payload))
+	buf[0] = frameMagic
+	buf[1] = f.Version
+	buf[2] = byte(f.Flags)
+	buf[3] = byte(f.Command)
+	binary.BigEndian.PutUint32(buf[4:8], uint32(len(f.Payload)))
 
 	crc := crc32.ChecksumIEEE(f.Payload)
-	binary.BigEndian.PutUint32(header[8:12], crc)
+	binary.BigEndian.PutUint32(buf[8:12], crc)
 
-	if _, err := w.Write(header); err != nil {
-		return err
-	}
-	if len(f.Payload) > 0 {
-		if _, err := w.Write(f.Payload); err != nil {
-			return err
-		}
-	}
-	return nil
+	copy(buf[frameHeaderLen:], f.Payload)
+
+	_, err := w.Write(buf)
+	return err
 }
 
 func ReadFrame(r io.Reader) (*Frame, error) {

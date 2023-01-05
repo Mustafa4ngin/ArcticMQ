@@ -86,23 +86,14 @@ func (s *Segment) Put(key, value []byte) error {
 		return ErrSegmentFull
 	}
 
-	offset := s.size
-	buf := make([]byte, entryHeaderSize)
+	buf := make([]byte, entrySize)
 	binary.BigEndian.PutUint32(buf[0:4], uint32(len(key)))
 	binary.BigEndian.PutUint32(buf[4:8], uint32(len(value)))
 	binary.BigEndian.PutUint32(buf[8:12], 0)
+	copy(buf[entryHeaderSize:], key)
+	copy(buf[entryHeaderSize+len(key):], value)
 
-	if _, err := s.file.WriteAt(buf, offset); err != nil {
-		return err
-	}
-	offset += entryHeaderSize
-
-	if _, err := s.file.WriteAt(key, offset); err != nil {
-		return err
-	}
-	offset += int64(len(key))
-
-	if _, err := s.file.WriteAt(value, offset); err != nil {
+	if _, err := s.file.WriteAt(buf, s.size); err != nil {
 		return err
 	}
 
@@ -198,8 +189,10 @@ func (s *Segment) Scan(fn func(key, value []byte) bool) error {
 		return ErrSegmentClosed
 	}
 
+	header := make([]byte, entryHeaderSize)
+	var valueBuf []byte
+
 	for key, offset := range s.offsets {
-		header := make([]byte, entryHeaderSize)
 		if _, err := s.file.ReadAt(header, offset); err != nil {
 			return err
 		}
@@ -212,13 +205,17 @@ func (s *Segment) Scan(fn func(key, value []byte) bool) error {
 			continue
 		}
 
-		value := make([]byte, valLen)
+		if cap(valueBuf) < valLen {
+			valueBuf = make([]byte, valLen)
+		} else {
+			valueBuf = valueBuf[:valLen]
+		}
 		valOffset := offset + entryHeaderSize + int64(keyLen)
-		if _, err := s.file.ReadAt(value, valOffset); err != nil {
+		if _, err := s.file.ReadAt(valueBuf, valOffset); err != nil {
 			return err
 		}
 
-		if !fn([]byte(key), value) {
+		if !fn([]byte(key), valueBuf) {
 			break
 		}
 	}
@@ -263,9 +260,11 @@ func (s *Segment) loadExisting() error {
 		return errors.New("invalid segment magic")
 	}
 
+	entryHdr := make([]byte, entryHeaderSize)
+	var keyBuf []byte
 	offset := int64(segHeaderSize)
+
 	for {
-		entryHdr := make([]byte, entryHeaderSize)
 		_, err := s.file.ReadAt(entryHdr, offset)
 		if err == io.EOF {
 			break
@@ -282,7 +281,11 @@ func (s *Segment) loadExisting() error {
 			break
 		}
 
-		keyBuf := make([]byte, keyLen)
+		if cap(keyBuf) < keyLen {
+			keyBuf = make([]byte, keyLen)
+		} else {
+			keyBuf = keyBuf[:keyLen]
+		}
 		if _, err := s.file.ReadAt(keyBuf, offset+entryHeaderSize); err != nil {
 			return err
 		}

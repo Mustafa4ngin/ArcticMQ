@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -164,15 +165,15 @@ func formatSeq(seq int) string {
 }
 
 func zeroPad(n, width int) string {
-	s := ""
-	for n > 0 {
-		s = string(rune('0'+n%10)) + s
-		n /= 10
+	s := strconv.Itoa(n)
+	if len(s) >= width {
+		return s
 	}
-	for len(s) < width {
-		s = "0" + s
+	pad := make([]byte, width-len(s))
+	for i := range pad {
+		pad[i] = '0'
 	}
-	return s
+	return string(pad) + s
 }
 
 func encodeRecord(rec *WALRecord) []byte {
