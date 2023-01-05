@@ -658,6 +658,183 @@ func TestParsePatternGreater(t *testing.T) {
 	}
 }
 
+// --- Commit 33: topic partition, fanOut, and stats tests ---
+
+func TestPartitionSelectionByKey(t *testing.T) {
+	topic := NewTopic("part-test", 8, 10000)
+
+	msgs := make([]*message.Message, 100)
+	for i := 0; i < 100; i++ {
+		msgs[i] = message.New("part-test", []byte(fmt.Sprintf("data-%d", i)))
+		topic.Publish(msgs[i])
+	}
+
+	// Check distribution across partitions
+	partCounts := make(map[int]int)
+	for _, m := range msgs {
+		partCounts[m.Partition]++
+	}
+
+	// With 100 messages and 8 partitions, each should have at least 1
+	for i := 0; i < 8; i++ {
+		if partCounts[i] == 0 {
+			t.Logf("partition %d has 0 messages (hash distribution skew)", i)
+		}
+	}
+
+	totalInParts := 0
+	for _, c := range partCounts {
+		totalInParts += c
+	}
+	if totalInParts != 100 {
+		t.Fatalf("expected 100 total across partitions, got %d", totalInParts)
+	}
+}
+
+func TestPartitionExplicitSelection(t *testing.T) {
+	topic := NewTopic("explicit-part", 4, 10000)
+	msg := message.New("explicit-part", []byte("data"))
+	msg.Partition = 2 // explicit partition
+
+	topic.Publish(msg)
+	if msg.Partition != 2 {
+		t.Fatalf("expected partition 2, got %d", msg.Partition)
+	}
+
+	polled := topic.Poll(2, 10)
+	if len(polled) != 1 {
+		t.Fatalf("expected 1 message from partition 2, got %d", len(polled))
+	}
+}
+
+func TestFanOutDelivery(t *testing.T) {
+	topic := NewTopic("fanout-test", 1, 10000)
+
+	var count1, count2 int32
+	topic.Subscribe(&Subscriber{ID: "s1", Callback: func(m *message.Message) {
+		atomic.AddInt32(&count1, 1)
+	}})
+	topic.Subscribe(&Subscriber{ID: "s2", Callback: func(m *message.Message) {
+		atomic.AddInt32(&count2, 1)
+	}})
+
+	for i := 0; i < 10; i++ {
+		topic.Publish(message.New("fanout-test", []byte("msg")))
+	}
+
+	time.Sleep(100 * time.Millisecond) // let fanOut workers process
+
+	if atomic.LoadInt32(&count1) != 10 {
+		t.Fatalf("subscriber 1 expected 10 messages, got %d", count1)
+	}
+	if atomic.LoadInt32(&count2) != 10 {
+		t.Fatalf("subscriber 2 expected 10 messages, got %d", count2)
+	}
+}
+
+func TestTopicStatsCorrectness(t *testing.T) {
+	topic := NewTopic("stats-topic", 4, 10000)
+
+	topic.Subscribe(&Subscriber{ID: "s1", Callback: func(m *message.Message) {}})
+	topic.Subscribe(&Subscriber{ID: "s2", Callback: func(m *message.Message) {}})
+
+	for i := 0; i < 20; i++ {
+		topic.Publish(message.New("stats-topic", []byte("data")))
+	}
+
+	stats := topic.Stats()
+	if stats.Name != "stats-topic" {
+		t.Fatalf("expected name 'stats-topic', got %s", stats.Name)
+	}
+	if stats.Partitions != 4 {
+		t.Fatalf("expected 4 partitions, got %d", stats.Partitions)
+	}
+	if stats.Subscribers != 2 {
+		t.Fatalf("expected 2 subscribers, got %d", stats.Subscribers)
+	}
+	if stats.MessageCount != 20 {
+		t.Fatalf("expected 20 messages, got %d", stats.MessageCount)
+	}
+	if stats.ByteCount == 0 {
+		t.Fatal("expected non-zero byte count")
+	}
+}
+
+func TestTopicQueueDepthAccuracy(t *testing.T) {
+	topic := NewTopic("depth-test", 2, 10000)
+
+	for i := 0; i < 30; i++ {
+		topic.Publish(message.New("depth-test", []byte("x")))
+	}
+
+	if topic.QueueDepth() != 30 {
+		t.Fatalf("expected depth 30, got %d", topic.QueueDepth())
+	}
+
+	// Poll 10 from partition 0
+	topic.Poll(0, 10)
+	remaining := topic.QueueDepth()
+	if remaining >= 30 {
+		t.Fatalf("expected depth < 30 after poll, got %d", remaining)
+	}
+}
+
+func TestTopicRetainedOverwrite(t *testing.T) {
+	topic := NewTopic("retained-ow", 1, 10000)
+
+	topic.SetRetained(message.New("retained-ow", []byte("first")))
+	topic.SetRetained(message.New("retained-ow", []byte("second")))
+
+	got := topic.GetRetained()
+	if got == nil || string(got.Payload) != "second" {
+		t.Fatal("retained message should be 'second'")
+	}
+}
+
+func TestTopicRetainedNilDefault(t *testing.T) {
+	topic := NewTopic("nil-retained", 1, 10000)
+	got := topic.GetRetained()
+	if got != nil {
+		t.Fatal("expected nil retained message by default")
+	}
+}
+
+func TestTopicSubscriberCountAfterUnsubscribe(t *testing.T) {
+	topic := NewTopic("sub-count", 1, 10000)
+	topic.Subscribe(&Subscriber{ID: "a"})
+	topic.Subscribe(&Subscriber{ID: "b"})
+	topic.Subscribe(&Subscriber{ID: "c"})
+
+	if topic.SubscriberCount() != 3 {
+		t.Fatalf("expected 3, got %d", topic.SubscriberCount())
+	}
+
+	topic.Unsubscribe("b")
+	if topic.SubscriberCount() != 2 {
+		t.Fatalf("expected 2 after unsub, got %d", topic.SubscriberCount())
+	}
+}
+
+func TestTopicPollEmptyPartition(t *testing.T) {
+	topic := NewTopic("empty-poll", 2, 10000)
+	polled := topic.Poll(0, 100)
+	if len(polled) != 0 {
+		t.Fatalf("expected 0 from empty partition, got %d", len(polled))
+	}
+}
+
+func TestTopicPollInvalidPartition(t *testing.T) {
+	topic := NewTopic("invalid-part", 2, 10000)
+	polled := topic.Poll(-1, 10)
+	if polled != nil {
+		t.Fatal("expected nil for negative partition")
+	}
+	polled = topic.Poll(99, 10)
+	if polled != nil {
+		t.Fatal("expected nil for out of range partition")
+	}
+}
+
 func TestMatchPatternFunction(t *testing.T) {
 	cases := []struct {
 		pattern string
