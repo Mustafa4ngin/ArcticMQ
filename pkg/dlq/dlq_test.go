@@ -345,3 +345,189 @@ func TestRetryManagerCancel(t *testing.T) {
 		t.Fatal("should be empty after cancel")
 	}
 }
+
+// --- Commit 34: DLQ index consistency, purge, retry edge case tests ---
+
+func TestDLQIndexConsistencyAfterRemove(t *testing.T) {
+	dlq := New(100, true)
+	msgs := make([]*message.Message, 5)
+	for i := 0; i < 5; i++ {
+		msgs[i] = message.New("test", []byte{byte(i)})
+		dlq.Add(msgs[i], "err", "")
+	}
+
+	// Remove middle element, check remaining are findable
+	dlq.Remove(msgs[2].ID)
+
+	for i, m := range msgs {
+		if i == 2 {
+			continue
+		}
+		_, ok := dlq.RetryOne(m.ID)
+		if !ok {
+			t.Fatalf("message %d should still be retrievable after removing index 2", i)
+		}
+	}
+}
+
+func TestDLQRemoveUpdatesIndexCorrectly(t *testing.T) {
+	dlq := New(100, true)
+	m1 := message.New("t", []byte("1"))
+	m2 := message.New("t", []byte("2"))
+	m3 := message.New("t", []byte("3"))
+
+	dlq.Add(m1, "err", "")
+	dlq.Add(m2, "err", "")
+	dlq.Add(m3, "err", "")
+
+	// Remove first, then verify others still accessible
+	dlq.Remove(m1.ID)
+	if dlq.Len() != 2 {
+		t.Fatalf("expected 2, got %d", dlq.Len())
+	}
+
+	// Both m2 and m3 should still be retrievable
+	found := false
+	for _, dm := range dlq.Peek(10) {
+		if dm.Original.ID == m2.ID || dm.Original.ID == m3.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("remaining messages should be accessible")
+	}
+}
+
+func TestDLQPurgeOlderThanKeepsRecent(t *testing.T) {
+	dlq := New(100, true)
+	dlq.Add(message.New("old", []byte("ancient")), "err", "")
+	time.Sleep(50 * time.Millisecond)
+
+	recentMsg := message.New("new", []byte("recent"))
+	dlq.Add(recentMsg, "err", "")
+
+	purged := dlq.PurgeOlderThan(30 * time.Millisecond)
+	if purged != 1 {
+		t.Fatalf("expected 1 purged, got %d", purged)
+	}
+	if dlq.Len() != 1 {
+		t.Fatalf("expected 1 remaining, got %d", dlq.Len())
+	}
+
+	// Verify index is valid for remaining message
+	_, ok := dlq.RetryOne(recentMsg.ID)
+	if !ok {
+		t.Fatal("recent message should be retrievable after purge")
+	}
+}
+
+func TestDLQRetryAllClearsIndex(t *testing.T) {
+	dlq := New(100, true)
+	for i := 0; i < 5; i++ {
+		dlq.Add(message.New("t", []byte{byte(i)}), "err", "")
+	}
+
+	retried := dlq.RetryAll()
+	if len(retried) != 5 {
+		t.Fatalf("expected 5, got %d", len(retried))
+	}
+
+	// Adding new messages after RetryAll should work correctly
+	newMsg := message.New("t", []byte("new"))
+	if err := dlq.Add(newMsg, "err", ""); err != nil {
+		t.Fatalf("should be able to add after retry all: %v", err)
+	}
+	if dlq.Len() != 1 {
+		t.Fatalf("expected 1 after re-add, got %d", dlq.Len())
+	}
+}
+
+func TestDLQCountByReasonEmpty(t *testing.T) {
+	dlq := New(100, true)
+	counts := dlq.CountByReason()
+	if len(counts) != 0 {
+		t.Fatalf("expected 0 reasons, got %d", len(counts))
+	}
+}
+
+func TestDLQFindByTopicEmpty(t *testing.T) {
+	dlq := New(100, true)
+	found := dlq.FindByTopic("nonexistent")
+	if len(found) != 0 {
+		t.Fatalf("expected 0, got %d", len(found))
+	}
+}
+
+func TestDLQFullThenRemoveAndAdd(t *testing.T) {
+	dlq := New(3, true)
+	msgs := make([]*message.Message, 3)
+	for i := 0; i < 3; i++ {
+		msgs[i] = message.New("t", []byte{byte(i)})
+		dlq.Add(msgs[i], "err", "")
+	}
+
+	if err := dlq.Add(message.New("t", []byte("overflow")), "err", ""); err != ErrDLQFull {
+		t.Fatal("expected ErrDLQFull")
+	}
+
+	dlq.Remove(msgs[0].ID)
+	if err := dlq.Add(message.New("t", []byte("new")), "err", ""); err != nil {
+		t.Fatalf("should succeed after remove: %v", err)
+	}
+}
+
+func TestDLQStatsAfterOperations(t *testing.T) {
+	dlq := New(100, true)
+	dlq.Add(message.New("t", []byte("1")), "err", "")
+	dlq.Add(message.New("t", []byte("2")), "err", "")
+
+	m3 := message.New("t", []byte("3"))
+	dlq.Add(m3, "err", "")
+	dlq.RetryOne(m3.ID)
+	dlq.Purge()
+
+	stats := dlq.Stats()
+	if stats.TotalReceived != 3 {
+		t.Fatalf("expected 3 received, got %d", stats.TotalReceived)
+	}
+	if stats.TotalRetried != 1 {
+		t.Fatalf("expected 1 retried, got %d", stats.TotalRetried)
+	}
+	if stats.TotalDiscarded != 2 {
+		t.Fatalf("expected 2 discarded, got %d", stats.TotalDiscarded)
+	}
+}
+
+func TestRetryPolicyJittered(t *testing.T) {
+	p := &RetryPolicy{
+		MaxRetries:     5,
+		InitialBackoff: time.Second,
+		MaxBackoff:     time.Minute,
+		Multiplier:     2.0,
+		Strategy:       BackoffJittered,
+	}
+
+	d1 := p.NextBackoff(1)
+	if d1 < time.Second || d1 > 10*time.Second {
+		t.Fatalf("jittered backoff out of range: %v", d1)
+	}
+}
+
+func TestRetryManagerPollReadyNoPending(t *testing.T) {
+	dlqInst := New(100, true)
+	rm := NewRetryManager(DefaultRetryPolicy(), dlqInst)
+
+	ready := rm.PollReady()
+	if ready != nil {
+		t.Fatal("expected nil when no pending entries")
+	}
+}
+
+func TestRetryManagerCancelNonexistent(t *testing.T) {
+	dlqInst := New(100, true)
+	rm := NewRetryManager(DefaultRetryPolicy(), dlqInst)
+
+	if rm.Cancel("ghost-id") {
+		t.Fatal("cancel should return false for nonexistent")
+	}
+}
