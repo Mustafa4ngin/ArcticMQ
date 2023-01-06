@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -142,6 +143,171 @@ func TestPriorityDrainByPriority(t *testing.T) {
 	}
 	if pq.Len() != 5 {
 		t.Fatalf("expected 5 remaining, got %d", pq.Len())
+	}
+}
+
+// --- Commit 35: heap invariant and advanced drain tests ---
+
+func TestPQHeapInvariant(t *testing.T) {
+	pq := NewPriority(1000)
+	priorities := []message.Priority{
+		message.PriorityLow, message.PriorityNormal,
+		message.PriorityHigh, message.PriorityCritical,
+	}
+
+	for i := 0; i < 200; i++ {
+		prio := priorities[i%4]
+		pq.Enqueue(message.NewWithPriority("test", []byte{byte(i)}, prio))
+	}
+
+	// Remove some from middle
+	peek := pq.Peek()
+	pq.Remove(peek.ID)
+
+	// Drain and verify ordering
+	var lastPrio message.Priority = message.PriorityCritical
+	count := 0
+	for {
+		m := pq.Dequeue()
+		if m == nil {
+			break
+		}
+		if m.Priority > lastPrio {
+			t.Fatalf("heap violation at position %d: got %d after %d", count, m.Priority, lastPrio)
+		}
+		lastPrio = m.Priority
+		count++
+	}
+	if count != 199 {
+		t.Fatalf("expected 199 items, got %d", count)
+	}
+}
+
+func TestPQDrainByPriorityPreservesHeap(t *testing.T) {
+	pq := NewPriority(100)
+	for i := 0; i < 10; i++ {
+		pq.Enqueue(message.NewWithPriority("test", []byte{byte(i)}, message.PriorityLow))
+	}
+	for i := 0; i < 5; i++ {
+		pq.Enqueue(message.NewWithPriority("test", []byte{byte(i + 10)}, message.PriorityCritical))
+	}
+
+	drained := pq.DrainByPriority(message.PriorityCritical, 100)
+	if len(drained) != 5 {
+		t.Fatalf("expected 5 critical, got %d", len(drained))
+	}
+
+	// Remaining should all be low priority
+	for {
+		m := pq.Dequeue()
+		if m == nil {
+			break
+		}
+		if m.Priority != message.PriorityLow {
+			t.Fatalf("expected low priority, got %d", m.Priority)
+		}
+	}
+}
+
+func TestPQRemoveByIdHeapIntegrity(t *testing.T) {
+	pq := NewPriority(100)
+	msgs := make([]*message.Message, 20)
+	priorities := []message.Priority{
+		message.PriorityLow, message.PriorityNormal,
+		message.PriorityHigh, message.PriorityCritical,
+	}
+
+	for i := 0; i < 20; i++ {
+		msgs[i] = message.NewWithPriority("test", []byte{byte(i)}, priorities[i%4])
+		pq.Enqueue(msgs[i])
+	}
+
+	// Remove every other message
+	for i := 0; i < 20; i += 2 {
+		pq.Remove(msgs[i].ID)
+	}
+
+	if pq.Len() != 10 {
+		t.Fatalf("expected 10, got %d", pq.Len())
+	}
+
+	// Verify heap ordering maintained
+	var lastPrio message.Priority = message.PriorityCritical
+	for {
+		m := pq.Dequeue()
+		if m == nil {
+			break
+		}
+		if m.Priority > lastPrio {
+			t.Fatal("heap violation after removals")
+		}
+		lastPrio = m.Priority
+	}
+}
+
+func TestPQConcurrentEnqueueDequeue(t *testing.T) {
+	pq := NewPriority(10000)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 1000; i++ {
+			pq.Enqueue(message.New("test", []byte{byte(i)}))
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		count := 0
+		for count < 500 {
+			if pq.Dequeue() != nil {
+				count++
+			}
+		}
+	}()
+
+	wg.Wait()
+}
+
+func TestPQClearAndReuse(t *testing.T) {
+	pq := NewPriority(100)
+	for i := 0; i < 50; i++ {
+		pq.Enqueue(message.New("test", []byte{byte(i)}))
+	}
+	pq.Clear()
+
+	if pq.Len() != 0 {
+		t.Fatalf("expected 0 after clear, got %d", pq.Len())
+	}
+	if pq.Peek() != nil {
+		t.Fatal("peek should be nil after clear")
+	}
+
+	// Reuse after clear
+	pq.Enqueue(message.New("test", []byte("reuse")))
+	if pq.Len() != 1 {
+		t.Fatalf("expected 1 after reuse, got %d", pq.Len())
+	}
+}
+
+func TestPQMaxSizeEnforcement(t *testing.T) {
+	pq := NewPriority(16)
+	for i := 0; i < 16; i++ {
+		ok := pq.Enqueue(message.New("test", []byte{byte(i)}))
+		if !ok {
+			t.Fatalf("enqueue failed at %d", i)
+		}
+	}
+	if pq.Enqueue(message.New("test", []byte("over"))) {
+		t.Fatal("should reject when full")
+	}
+	if !pq.IsEmpty() == true {
+		// not empty
+	}
+	if pq.Len() != 16 {
+		t.Fatalf("expected 16, got %d", pq.Len())
 	}
 }
 
