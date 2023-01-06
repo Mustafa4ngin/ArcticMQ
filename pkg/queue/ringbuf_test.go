@@ -214,6 +214,123 @@ func TestRingBufferCapacity(t *testing.T) {
 	}
 }
 
+// --- Commit 37: ring buffer advanced tests ---
+
+func TestRingBufferWrapAroundMultiCycle(t *testing.T) {
+	rb := NewRingBuffer(8)
+
+	for cycle := 0; cycle < 10; cycle++ {
+		msgs := make([]*message.Message, 8)
+		for i := 0; i < 8; i++ {
+			msgs[i] = message.New("test", []byte{byte(cycle), byte(i)})
+			if err := rb.Write(msgs[i]); err != nil {
+				t.Fatalf("cycle %d write %d: %v", cycle, i, err)
+			}
+		}
+		batch := rb.ReadBatch(8)
+		if len(batch) != 8 {
+			t.Fatalf("cycle %d: expected 8, got %d", cycle, len(batch))
+		}
+		for i, m := range batch {
+			if m.ID != msgs[i].ID {
+				t.Fatalf("cycle %d pos %d: ID mismatch", cycle, i)
+			}
+		}
+	}
+}
+
+func TestRingBufferBatchWritePartial(t *testing.T) {
+	rb := NewRingBuffer(4)
+	// Fill 2 slots first
+	rb.Write(message.New("test", []byte("pre1")))
+	rb.Write(message.New("test", []byte("pre2")))
+
+	msgs := make([]*message.Message, 4)
+	for i := range msgs {
+		msgs[i] = message.New("test", []byte{byte(i)})
+	}
+
+	n, err := rb.WriteBatch(msgs)
+	if err != ErrBufferFull {
+		t.Fatalf("expected ErrBufferFull, got %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 partial written, got %d", n)
+	}
+}
+
+func TestRingBufferBatchReadMoreThanAvailable(t *testing.T) {
+	rb := NewRingBuffer(16)
+	rb.Write(message.New("test", []byte("only")))
+
+	batch := rb.ReadBatch(100)
+	if len(batch) != 1 {
+		t.Fatalf("expected 1, got %d", len(batch))
+	}
+}
+
+func TestRingBufferPositions(t *testing.T) {
+	rb := NewRingBuffer(8)
+	if rb.WritePosition() != 0 || rb.ReadPosition() != 0 {
+		t.Fatal("initial positions should be 0")
+	}
+
+	rb.Write(message.New("test", []byte("a")))
+	rb.Write(message.New("test", []byte("b")))
+	if rb.WritePosition() != 2 {
+		t.Fatalf("expected write pos 2, got %d", rb.WritePosition())
+	}
+
+	rb.Read()
+	if rb.ReadPosition() != 1 {
+		t.Fatalf("expected read pos 1, got %d", rb.ReadPosition())
+	}
+}
+
+func TestRingBufferResetClearsData(t *testing.T) {
+	rb := NewRingBuffer(8)
+	for i := 0; i < 5; i++ {
+		rb.Write(message.New("test", []byte{byte(i)}))
+	}
+	rb.Read()
+	rb.Read()
+	rb.Reset()
+
+	if !rb.IsEmpty() {
+		t.Fatal("should be empty after reset")
+	}
+	if rb.Len() != 0 {
+		t.Fatal("len should be 0 after reset")
+	}
+
+	// Verify we can write full capacity after reset
+	for i := 0; i < 8; i++ {
+		if err := rb.Write(message.New("test", []byte{byte(i)})); err != nil {
+			t.Fatalf("write after reset failed at %d: %v", i, err)
+		}
+	}
+}
+
+func TestRingBufferPeekAtBoundary(t *testing.T) {
+	rb := NewRingBuffer(4)
+	for i := 0; i < 4; i++ {
+		rb.Write(message.New("test", []byte{byte(i)}))
+	}
+	// Read 2, write 2 more (wraps)
+	rb.Read()
+	rb.Read()
+	rb.Write(message.New("test", []byte{byte(10)}))
+	rb.Write(message.New("test", []byte{byte(11)}))
+
+	// Should be able to peek at all 4 elements
+	for i := uint64(0); i < 4; i++ {
+		_, err := rb.PeekAt(i)
+		if err != nil {
+			t.Fatalf("peek at offset %d failed: %v", i, err)
+		}
+	}
+}
+
 func TestRingBufferIsEmptyIsFull(t *testing.T) {
 	rb := NewRingBuffer(4)
 	if !rb.IsEmpty() {
