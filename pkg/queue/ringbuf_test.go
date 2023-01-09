@@ -350,3 +350,53 @@ func TestRingBufferIsEmptyIsFull(t *testing.T) {
 		t.Fatal("buffer should be full")
 	}
 }
+
+func TestRingBufferConcurrentReadWrite(t *testing.T) {
+	rb := NewRingBuffer(256)
+	var wg sync.WaitGroup
+	total := 500
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < total; i++ {
+			for rb.IsFull() {
+				// spin
+			}
+			rb.Write(message.New("test", []byte{byte(i)}))
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		read := 0
+		for read < total {
+			if !rb.IsEmpty() {
+				if _, err := rb.Read(); err == nil {
+					read++
+				}
+			}
+		}
+	}()
+
+	wg.Wait()
+	if rb.Len() != 0 {
+		t.Fatalf("expected 0, got %d", rb.Len())
+	}
+}
+
+func TestRingBufferBatchReadEmpty(t *testing.T) {
+	rb := NewRingBuffer(8)
+	batch := rb.ReadBatch(10)
+	if len(batch) != 0 {
+		t.Fatalf("expected 0 from empty buffer, got %d", len(batch))
+	}
+}
+
+func TestRingBufferWriteBatchEmpty(t *testing.T) {
+	rb := NewRingBuffer(8)
+	n, err := rb.WriteBatch(nil)
+	if err != nil || n != 0 {
+		t.Fatalf("expected 0, nil for empty batch, got %d, %v", n, err)
+	}
+}
