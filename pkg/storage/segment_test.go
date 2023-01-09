@@ -226,3 +226,126 @@ func TestSegmentClosedError(t *testing.T) {
 		t.Fatalf("expected ErrSegmentClosed, got %v", err)
 	}
 }
+
+// --- Commit 38: storage segment CRUD, scan, and recovery tests ---
+
+func TestSegmentDeleteAndScan(t *testing.T) {
+	dir := t.TempDir()
+	seg, err := NewSegment(filepath.Join(dir, "seg.dat"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.Close()
+
+	seg.Put([]byte("keep1"), []byte("val1"))
+	seg.Put([]byte("delete1"), []byte("val2"))
+	seg.Put([]byte("keep2"), []byte("val3"))
+
+	seg.Delete([]byte("delete1"))
+
+	count := 0
+	seg.Scan(func(key, value []byte) bool {
+		if string(key) == "delete1" {
+			t.Fatal("deleted key should not appear in scan")
+		}
+		count++
+		return true
+	})
+	if count != 2 {
+		t.Fatalf("expected 2, got %d", count)
+	}
+}
+
+func TestSegmentReopenAfterDelete(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seg.dat")
+
+	seg, err := NewSegment(path, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg.Put([]byte("a"), []byte("1"))
+	seg.Put([]byte("b"), []byte("2"))
+	seg.Delete([]byte("a"))
+	seg.Close()
+
+	seg2, err := NewSegment(path, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg2.Close()
+
+	if seg2.Has([]byte("a")) {
+		t.Fatal("deleted key should not exist after reopen")
+	}
+	val, err := seg2.Get([]byte("b"))
+	if err != nil || string(val) != "2" {
+		t.Fatal("non-deleted key should persist")
+	}
+}
+
+func TestSegmentSize(t *testing.T) {
+	dir := t.TempDir()
+	seg, err := NewSegment(filepath.Join(dir, "seg.dat"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.Close()
+
+	initialSize := seg.Size()
+	seg.Put([]byte("key"), []byte("value"))
+	if seg.Size() <= initialSize {
+		t.Fatal("size should increase after put")
+	}
+}
+
+func TestSegmentKeysAfterDelete(t *testing.T) {
+	dir := t.TempDir()
+	seg, err := NewSegment(filepath.Join(dir, "seg.dat"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.Close()
+
+	seg.Put([]byte("x"), []byte("1"))
+	seg.Put([]byte("y"), []byte("2"))
+	seg.Put([]byte("z"), []byte("3"))
+	seg.Delete([]byte("y"))
+
+	keys := seg.Keys()
+	if len(keys) != 2 {
+		t.Fatalf("expected 2 keys after delete, got %d", len(keys))
+	}
+}
+
+func TestSegmentPath(t *testing.T) {
+	got := SegmentPath("/data", 5)
+	expected := filepath.Join("/data", "seg-000005.dat")
+	if got != expected {
+		t.Fatalf("expected %s, got %s", expected, got)
+	}
+}
+
+func TestSegmentCloseIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	seg, err := NewSegment(filepath.Join(dir, "seg.dat"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg.Close()
+	seg.Close() // second close should be safe
+}
+
+func TestSegmentScanClosed(t *testing.T) {
+	dir := t.TempDir()
+	seg, err := NewSegment(filepath.Join(dir, "seg.dat"), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg.Close()
+
+	err = seg.Scan(func(key, value []byte) bool { return true })
+	if err != ErrSegmentClosed {
+		t.Fatalf("expected ErrSegmentClosed, got %v", err)
+	}
+}
