@@ -206,6 +206,97 @@ func TestWALEmptyKeyValue(t *testing.T) {
 	}
 }
 
+// --- Commit 39: WAL append, rotate, sync, and record encode/decode tests ---
+
+func TestWALWrittenCounter(t *testing.T) {
+	dir := t.TempDir()
+	w, err := NewWAL(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	if w.Written() != 0 {
+		t.Fatal("initial written should be 0")
+	}
+
+	for i := 0; i < 10; i++ {
+		w.Append(&WALRecord{Type: RecordPut, Key: []byte("k"), Value: []byte("v")})
+	}
+
+	if w.Written() != 10 {
+		t.Fatalf("expected 10 written, got %d", w.Written())
+	}
+}
+
+func TestWALSyncAfterClose(t *testing.T) {
+	dir := t.TempDir()
+	w, err := NewWAL(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+
+	if err := w.Sync(); err != ErrWALClosed {
+		t.Fatalf("expected ErrWALClosed on sync after close, got %v", err)
+	}
+}
+
+func TestWALCloseIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	w, err := NewWAL(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if err := w.Close(); err != nil {
+		t.Fatalf("second close should not error: %v", err)
+	}
+}
+
+func TestWALRotationSequence(t *testing.T) {
+	dir := t.TempDir()
+	w, err := NewWAL(dir, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 100; i++ {
+		w.Append(&WALRecord{Type: RecordPut, Key: []byte("key"), Value: make([]byte, 10)})
+	}
+	w.Close()
+
+	entries, _ := os.ReadDir(dir)
+	walFiles := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			walFiles++
+		}
+	}
+	if walFiles < 3 {
+		t.Fatalf("expected at least 3 WAL files, got %d", walFiles)
+	}
+}
+
+func TestRecordEncodeDecodeTimestamp(t *testing.T) {
+	ts := time.Now().UnixNano()
+	rec := &WALRecord{
+		Type:      RecordCommit,
+		Timestamp: ts,
+		Key:       []byte("ts-key"),
+		Value:     []byte("ts-val"),
+	}
+
+	data := encodeRecord(rec)
+	decoded, err := DecodeRecord(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Timestamp != ts {
+		t.Fatalf("timestamp mismatch: expected %d, got %d", ts, decoded.Timestamp)
+	}
+}
+
 func TestWALLargeRecord(t *testing.T) {
 	rec := &WALRecord{
 		Type:  RecordPut,
