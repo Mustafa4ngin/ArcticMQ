@@ -283,6 +283,128 @@ func TestCodecPublishTimestamps(t *testing.T) {
 	}
 }
 
+// --- Commit 40: protocol codec round-trip tests for all message types ---
+
+func TestPublishRoundTripWithAllHeaders(t *testing.T) {
+	msg := message.New("complex.topic", []byte("complex-payload"))
+	msg.Priority = message.PriorityCritical
+	for i := 0; i < 10; i++ {
+		msg.SetHeader("key-"+string(rune('a'+i)), "value-"+string(rune('A'+i)))
+	}
+
+	encoded := EncodePublish(msg)
+	decoded, err := DecodePublish(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Headers) != 10 {
+		t.Fatalf("expected 10 headers, got %d", len(decoded.Headers))
+	}
+	for k, v := range msg.Headers {
+		dv, ok := decoded.GetHeader(k)
+		if !ok || dv != v {
+			t.Fatalf("header %s: expected %s, got %s", k, v, dv)
+		}
+	}
+}
+
+func TestSubscribeEmptyGroup(t *testing.T) {
+	encoded := EncodeSubscribe("topic-only", "")
+	topic, group, err := DecodeSubscribe(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topic != "topic-only" {
+		t.Fatalf("topic: %s", topic)
+	}
+	if group != "" {
+		t.Fatalf("expected empty group, got %s", group)
+	}
+}
+
+func TestFetchRoundTripZeroTimeout(t *testing.T) {
+	encoded := EncodeFetch("zero-timeout", 50, 0)
+	topic, max, timeout, err := DecodeFetch(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topic != "zero-timeout" || max != 50 || timeout != 0 {
+		t.Fatalf("got topic=%s max=%d timeout=%d", topic, max, timeout)
+	}
+}
+
+func TestErrorRoundTripLargeMessage(t *testing.T) {
+	longMsg := string(make([]byte, 1000))
+	encoded := EncodeError(500, longMsg)
+	code, msg, err := DecodeError(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 500 || len(msg) != 1000 {
+		t.Fatalf("code=%d, msg len=%d", code, len(msg))
+	}
+}
+
+func TestFrameWriteReadAllCommands(t *testing.T) {
+	cmds := []CommandType{
+		CmdPublish, CmdSubscribe, CmdUnsubscribe, CmdAck, CmdNack,
+		CmdPing, CmdPong, CmdCreateTopic, CmdDeleteTopic, CmdListTopics,
+		CmdJoinGroup, CmdLeaveGroup, CmdCommitOffset, CmdFetchMessages,
+		CmdError, CmdOK, CmdHeartbeat, CmdStats,
+	}
+
+	for _, cmd := range cmds {
+		var buf bytes.Buffer
+		f := NewFrame(cmd, []byte("test"))
+		if err := WriteFrame(&buf, f); err != nil {
+			t.Fatalf("write %s: %v", cmd, err)
+		}
+		got, err := ReadFrame(&buf)
+		if err != nil {
+			t.Fatalf("read %s: %v", cmd, err)
+		}
+		if got.Command != cmd {
+			t.Fatalf("expected %s, got %s", cmd, got.Command)
+		}
+	}
+}
+
+func TestTopicNameRoundTripEmpty(t *testing.T) {
+	encoded := EncodeTopicName("")
+	name, err := DecodeTopicName(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != "" {
+		t.Fatalf("expected empty, got %s", name)
+	}
+}
+
+func TestAckRoundTripLongID(t *testing.T) {
+	longID := string(make([]byte, 256))
+	encoded := EncodeAck(longID)
+	decoded, err := DecodeAck(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded) != 256 {
+		t.Fatalf("expected 256 char ID, got %d", len(decoded))
+	}
+}
+
+func TestFrameSetFlag(t *testing.T) {
+	f := NewFrame(CmdPublish, []byte("data"))
+	f.SetFlag(FlagCompressed)
+	f.SetFlag(FlagBatch)
+
+	if !f.HasFlag(FlagCompressed) || !f.HasFlag(FlagBatch) {
+		t.Fatal("flags not set correctly")
+	}
+	if f.HasFlag(FlagError) {
+		t.Fatal("should not have FlagError")
+	}
+}
+
 func TestCodecDecodeShortPayload(t *testing.T) {
 	_, err := DecodePublish([]byte{0, 1, 2})
 	if err != ErrPayloadTooShort {
