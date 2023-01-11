@@ -307,6 +307,167 @@ func TestRegistryNames(t *testing.T) {
 	}
 }
 
+// --- Commit 42: metrics histogram window, percentile accuracy, registry snapshot tests ---
+
+func TestHistogramWindowOverflow(t *testing.T) {
+	h := NewHistogram("win-test", DefaultBuckets(), nil)
+	// Fill window and overflow
+	for i := 0; i < defaultWindowSize+100; i++ {
+		h.Observe(float64(i))
+	}
+
+	if h.Count() != int64(defaultWindowSize+100) {
+		t.Fatalf("count should track all observations, got %d", h.Count())
+	}
+
+	// Percentile should still work on window
+	p50 := h.Percentile(50)
+	if p50 <= 0 {
+		t.Fatalf("p50 should be positive, got %f", p50)
+	}
+}
+
+func TestHistogramPercentileAccuracyKnownData(t *testing.T) {
+	h := NewHistogram("known", nil, nil)
+	// Insert known values: 1, 2, 3, ..., 100
+	for i := 1; i <= 100; i++ {
+		h.Observe(float64(i))
+	}
+
+	p0 := h.Percentile(0)
+	if p0 != 1.0 {
+		t.Fatalf("p0 expected 1, got %f", p0)
+	}
+
+	p100 := h.Percentile(100)
+	if p100 != 100.0 {
+		t.Fatalf("p100 expected 100, got %f", p100)
+	}
+
+	p50 := h.Percentile(50)
+	if p50 < 49 || p50 > 51 {
+		t.Fatalf("p50 expected ~50, got %f", p50)
+	}
+}
+
+func TestHistogramStdDevKnown(t *testing.T) {
+	h := NewHistogram("stddev", nil, nil)
+	// Values: 2, 4, 4, 4, 5, 5, 7, 9 → mean=5, stddev≈2.0
+	values := []float64{2, 4, 4, 4, 5, 5, 7, 9}
+	for _, v := range values {
+		h.Observe(v)
+	}
+
+	sd := h.StdDev()
+	if sd < 1.5 || sd > 2.5 {
+		t.Fatalf("expected stddev ~2.0, got %f", sd)
+	}
+}
+
+func TestHistogramBucketCounts(t *testing.T) {
+	h := NewHistogram("buckets", []float64{1.0, 5.0, 10.0}, nil)
+	h.Observe(0.5)
+	h.Observe(3.0)
+	h.Observe(7.0)
+	h.Observe(15.0)
+
+	counts := h.BucketCounts()
+	if counts[1.0] != 1 {
+		t.Fatalf("bucket 1.0: expected 1, got %d", counts[1.0])
+	}
+}
+
+func TestRegistrySnapshotValues(t *testing.T) {
+	r := NewRegistry()
+	r.Counter("total_requests", nil).Add(42)
+	r.Gauge("active_connections", nil).Set(7)
+	h := r.Histogram("request_latency", DefaultBuckets(), nil)
+	h.Observe(0.1)
+	h.Observe(0.5)
+
+	snap := r.Snapshot()
+	if snap.Counters["total_requests"] != 42 {
+		t.Fatalf("counter: expected 42, got %d", snap.Counters["total_requests"])
+	}
+	if snap.Gauges["active_connections"] != 7 {
+		t.Fatalf("gauge: expected 7, got %d", snap.Gauges["active_connections"])
+	}
+	if snap.Histograms["request_latency"].Count != 2 {
+		t.Fatalf("histogram count: expected 2, got %d", snap.Histograms["request_latency"].Count)
+	}
+}
+
+func TestRegistryResetPreservesMetrics(t *testing.T) {
+	r := NewRegistry()
+	c := r.Counter("req", nil)
+	c.Add(100)
+	r.Reset()
+
+	// Counter should be zero but still registered
+	c2 := r.GetCounter("req")
+	if c2 == nil {
+		t.Fatal("counter should still exist after reset")
+	}
+	if c2.Value() != 0 {
+		t.Fatalf("expected 0, got %d", c2.Value())
+	}
+}
+
+func TestMakeKeyDeterministic(t *testing.T) {
+	tags := map[string]string{"b": "2", "a": "1", "c": "3"}
+	k1 := makeKey("metric", tags)
+	k2 := makeKey("metric", tags)
+	if k1 != k2 {
+		t.Fatal("makeKey should be deterministic")
+	}
+}
+
+func TestMakeKeyNoTags(t *testing.T) {
+	k := makeKey("metric", nil)
+	if k != "metric" {
+		t.Fatalf("expected 'metric', got %s", k)
+	}
+}
+
+func TestCounterConcurrentMany(t *testing.T) {
+	c := NewCounter("stress", nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 500; j++ {
+				c.Inc()
+			}
+		}()
+	}
+	wg.Wait()
+	if c.Value() != 100000 {
+		t.Fatalf("expected 100000, got %d", c.Value())
+	}
+}
+
+func TestHistogramNameAndTags(t *testing.T) {
+	h := NewHistogram("test-hist", nil, map[string]string{"env": "prod"})
+	if h.Name() != "test-hist" {
+		t.Fatalf("expected 'test-hist', got %s", h.Name())
+	}
+}
+
+func TestGaugeName(t *testing.T) {
+	g := NewGauge("test-gauge", nil)
+	if g.Name() != "test-gauge" {
+		t.Fatalf("expected 'test-gauge', got %s", g.Name())
+	}
+}
+
+func TestCounterName(t *testing.T) {
+	c := NewCounter("test-counter", nil)
+	if c.Name() != "test-counter" {
+		t.Fatalf("expected 'test-counter', got %s", c.Name())
+	}
+}
+
 func TestRegistryTaggedMetrics(t *testing.T) {
 	r := NewRegistry()
 	c1 := r.Counter("req", map[string]string{"method": "GET"})
