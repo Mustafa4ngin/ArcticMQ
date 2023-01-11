@@ -286,6 +286,133 @@ func TestOffsetStoreLastCommitTime(t *testing.T) {
 	}
 }
 
+// --- Commit 41: consumer group rebalance, heartbeat, and expiry tests ---
+
+func TestGroupRebalanceEvenDistribution(t *testing.T) {
+	g := NewGroup("g1", "orders", 12)
+	g.Join("m1")
+	g.Join("m2")
+	g.Join("m3")
+
+	for _, id := range []string{"m1", "m2", "m3"} {
+		parts := g.GetAssignment(id)
+		if len(parts) != 4 {
+			t.Fatalf("member %s should have 4 partitions, got %d", id, len(parts))
+		}
+	}
+}
+
+func TestGroupRebalanceUnevenDistribution(t *testing.T) {
+	g := NewGroup("g1", "orders", 7)
+	g.Join("m1")
+	g.Join("m2")
+	g.Join("m3")
+
+	total := 0
+	for _, id := range []string{"m1", "m2", "m3"} {
+		parts := g.GetAssignment(id)
+		total += len(parts)
+	}
+	if total != 7 {
+		t.Fatalf("total should be 7, got %d", total)
+	}
+}
+
+func TestGroupExpireMembersNone(t *testing.T) {
+	g := NewGroup("g1", "orders", 4)
+	g.Join("m1")
+
+	expired := g.ExpireMembers(time.Hour)
+	if len(expired) != 0 {
+		t.Fatalf("expected 0 expired, got %d", len(expired))
+	}
+}
+
+func TestGroupGetMemberNotFound(t *testing.T) {
+	g := NewGroup("g1", "orders", 4)
+	_, ok := g.GetMember("nonexistent")
+	if ok {
+		t.Fatal("expected not found")
+	}
+}
+
+func TestGroupGetAssignmentNotFound(t *testing.T) {
+	g := NewGroup("g1", "orders", 4)
+	parts := g.GetAssignment("nonexistent")
+	if parts != nil {
+		t.Fatal("expected nil for nonexistent member")
+	}
+}
+
+func TestGroupPartitionOwnerUnassigned(t *testing.T) {
+	g := NewGroup("g1", "orders", 4)
+	_, ok := g.PartitionOwner(0)
+	if ok {
+		t.Fatal("expected no owner for empty group")
+	}
+}
+
+func TestManagerCreateGroup(t *testing.T) {
+	m := NewManager()
+	g, err := m.CreateGroup("g1", "orders", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.ID != "g1" {
+		t.Fatalf("expected g1, got %s", g.ID)
+	}
+}
+
+func TestManagerCreateGroupDuplicate(t *testing.T) {
+	m := NewManager()
+	m.CreateGroup("g1", "orders", 4)
+	_, err := m.CreateGroup("g1", "orders", 4)
+	if err != ErrGroupExists {
+		t.Fatalf("expected ErrGroupExists, got %v", err)
+	}
+}
+
+func TestManagerDeleteGroup(t *testing.T) {
+	m := NewManager()
+	m.CreateGroup("g1", "orders", 4)
+	if err := m.DeleteGroup("g1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteGroup("g1"); err != ErrGroupNotFound {
+		t.Fatalf("expected ErrGroupNotFound, got %v", err)
+	}
+}
+
+func TestManagerListGroups(t *testing.T) {
+	m := NewManager()
+	m.CreateGroup("g1", "orders", 4)
+	m.CreateGroup("g2", "events", 4)
+
+	groups := m.ListGroups()
+	if len(groups) != 2 {
+		t.Fatalf("expected 2, got %d", len(groups))
+	}
+}
+
+func TestManagerGroupCount(t *testing.T) {
+	m := NewManager()
+	m.CreateGroup("g1", "orders", 4)
+	m.CreateGroup("g2", "events", 4)
+	m.CreateGroup("g3", "logs", 4)
+
+	if m.GroupCount() != 3 {
+		t.Fatalf("expected 3, got %d", m.GroupCount())
+	}
+}
+
+func TestManagerGetGroupNotFound(t *testing.T) {
+	m := NewManager()
+	_, err := m.GetGroup("nonexistent")
+	if err != ErrGroupNotFound {
+		t.Fatalf("expected ErrGroupNotFound, got %v", err)
+	}
+}
+
 func TestOffsetStoreOverwrite(t *testing.T) {
 	s := NewOffsetStore()
 	s.Commit("g1", 0, 100, "first")
