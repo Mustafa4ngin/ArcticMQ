@@ -6,6 +6,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"time"
 )
 
 const (
@@ -20,10 +21,12 @@ type IndexEntry struct {
 }
 
 type Index struct {
-	mu      sync.RWMutex
-	path    string
-	entries []IndexEntry
-	lookup  map[int64]int
+	mu              sync.RWMutex
+	path            string
+	entries         []IndexEntry
+	lookup          map[int64]int
+	lastCheckpoint  time.Time
+	checkpointSeq   uint64
 }
 
 func NewIndex(path string) (*Index, error) {
@@ -181,6 +184,32 @@ func (idx *Index) Save() error {
 		return err
 	}
 	return f.Sync()
+}
+
+// Checkpoint saves the index to disk and records checkpoint metadata.
+func (idx *Index) Checkpoint() error {
+	if err := idx.Save(); err != nil {
+		return err
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	idx.lastCheckpoint = time.Now()
+	idx.checkpointSeq++
+	return nil
+}
+
+// LastCheckpointTime returns when the last checkpoint was taken.
+func (idx *Index) LastCheckpointTime() time.Time {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.lastCheckpoint
+}
+
+// CheckpointSeq returns the checkpoint sequence number.
+func (idx *Index) CheckpointSeq() uint64 {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	return idx.checkpointSeq
 }
 
 func (idx *Index) load() error {
