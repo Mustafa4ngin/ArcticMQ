@@ -33,4 +33,5 @@ Thumbs.db
 /data/
 *.wal
 *.seg
-*.idx
+*.idxbin/
+coverage.out
